@@ -14,7 +14,7 @@ Windows 可执行程序可从 [GitHub Releases](https://github.com/wr0ld/dual-ni
 
 下载 `双网卡路由工具.exe` 后，建议放入单独目录并以管理员身份运行。程序会在 EXE 同目录创建 `route_config.json`。
 
-![示例](E:\tools\双网卡路由工具\dist\示例.png)
+![双网卡路由工具界面示例](./dist/示例.png)
 
 ## 功能
 
