@@ -1,0 +1,1360 @@
+# -*- coding: utf-8 -*-
+"""
+双网卡路由分流工具
+=======================
+场景:网线(以太网)走内网,WiFi 走外网。
+
+设计原则:
+  1. 完全自定义:网卡、网关、内网网段、各自 IP 都能手动填,不自动覆盖用户输入。
+  2. CIDR 正确解析:任意 /8 ~ /32 网段都能正确换算成子网掩码加路由。
+  3. 真实反映系统路由:开启/关闭时扫描真实路由表,删除真正生效的路由。
+
+以管理员身份运行。
+"""
+
+import ipaddress
+import json
+import os
+import subprocess
+import sys
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+CFG_FILE = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "route_config.json")
+
+
+# ---------------------------------------------------------------- 底层命令
+def run(cmd):
+    """执行命令,返回 (returncode, stdout, stderr)。字节读取 + 自适应当码。"""
+    startupinfo = None
+    if os.name == "nt":
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    p = subprocess.run(cmd, capture_output=True, startupinfo=startupinfo)
+
+    def _dec(data):
+        if not data:
+            return ""
+        for enc in ("utf-8", "gbk"):
+            try:
+                return data.decode(enc)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return data.decode("utf-8", errors="replace")
+
+    return p.returncode, _dec(p.stdout).strip(), _dec(p.stderr).strip()
+
+
+def is_admin():
+    try:
+        import ctypes
+        return ctypes.windll.shell32.IsUserAnAdmin() != 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 网卡发现
+def get_adapter_names():
+    """列出 IPv4 网络适配器（包括未连接网线的接口），去重并排除回环。"""
+    code, out, _ = run(["netsh", "interface", "ipv4", "show", "interfaces"])
+    names = []
+    if code != 0:
+        return names
+    for line in out.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        parts = s.split()
+        if len(parts) < 5 or not parts[0].isdigit():
+            continue
+        name = " ".join(parts[4:]).strip()
+        low = name.lower()
+        if "loopback" in low or "回环" in low:
+            continue
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def get_adapter_state(name):
+    """返回接口状态文本：已连接、未连接或未知。"""
+    code, out, _ = run(["netsh", "interface", "ipv4", "show", "interfaces"])
+    if code != 0:
+        return "未知"
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or not parts[0].isdigit():
+            continue
+        parsed_name = " ".join(parts[4:]).strip()
+        if parsed_name.casefold() != name.strip().casefold():
+            continue
+        state = parts[3].casefold()
+        if state in ("connected", "已连接"):
+            return "已连接"
+        if state in ("disconnected", "未连接"):
+            return "未连接"
+        return parts[3]
+    return "未知"
+
+
+def get_if_index(name):
+    """根据网卡名称获取接口索引。"""
+    code, out, _ = run(["netsh", "interface", "ipv4", "show", "interfaces"])
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or not parts[0].isdigit():
+            continue
+        parsed_name = " ".join(parts[4:]).strip()
+        if name and parsed_name.casefold() == name.strip().casefold():
+            return int(parts[0])
+    return None
+
+
+def run_powershell(script):
+    """运行 PowerShell，并强制使用 UTF-8 输出。"""
+    prefix = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+    return run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", prefix + script])
+
+
+def get_interface_metric_state(if_index):
+    """读取 IPv4 接口跃点设置，返回可用于恢复的字典。"""
+    if if_index is None:
+        return None
+    script = (
+        f"$x=Get-NetIPInterface -AddressFamily IPv4 -InterfaceIndex {int(if_index)} "
+        "-ErrorAction Stop; "
+        "[pscustomobject]@{automatic=[string]$x.AutomaticMetric;"
+        "metric=[int]$x.InterfaceMetric}|ConvertTo-Json -Compress"
+    )
+    code, out, _ = run_powershell(script)
+    if code != 0 or not out:
+        return None
+    try:
+        data = json.loads(out)
+        return {
+            "if_index": int(if_index),
+            "automatic": str(data["automatic"]),
+            "metric": int(data["metric"]),
+        }
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def set_interface_metric(if_index, metric):
+    script = (
+        f"Set-NetIPInterface -AddressFamily IPv4 -InterfaceIndex {int(if_index)} "
+        f"-AutomaticMetric Disabled -InterfaceMetric {int(metric)} -ErrorAction Stop"
+    )
+    return run_powershell(script)
+
+
+def restore_interface_metric(if_index, state):
+    if if_index is None or not isinstance(state, dict):
+        return (1, "", "没有可恢复的接口跃点记录")
+    if str(state.get("automatic", "")).casefold() == "enabled":
+        script = (
+            f"Set-NetIPInterface -AddressFamily IPv4 -InterfaceIndex {int(if_index)} "
+            "-AutomaticMetric Enabled -ErrorAction Stop"
+        )
+    else:
+        metric = int(state.get("metric", 0))
+        script = (
+            f"Set-NetIPInterface -AddressFamily IPv4 -InterfaceIndex {int(if_index)} "
+            f"-AutomaticMetric Disabled -InterfaceMetric {metric} -ErrorAction Stop"
+        )
+    return run_powershell(script)
+
+
+def find_best_route(remote_ip):
+    """查询 Windows 实际会为目标选择的接口、源 IP、网关和路由前缀。"""
+    if not _looks_like_ip(remote_ip):
+        return None
+    script = (
+        f"$items=@(Find-NetRoute -RemoteIPAddress '{remote_ip}' -ErrorAction Stop);"
+        "$addr=$items|Where-Object {$null -ne $_.IPAddress}|Select-Object -First 1;"
+        "$route=$items|Where-Object {$null -ne $_.DestinationPrefix}|Select-Object -First 1;"
+        "[pscustomobject]@{interface=[string]$route.InterfaceAlias;"
+        "if_index=[int]$route.InterfaceIndex;source=[string]$addr.IPAddress;"
+        "gateway=[string]$route.NextHop;prefix=[string]$route.DestinationPrefix}|"
+        "ConvertTo-Json -Compress"
+    )
+    code, out, _ = run_powershell(script)
+    if code != 0 or not out:
+        return None
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError:
+        return None
+
+
+def get_if_info(name):
+    """获取网卡的 IP / 网关 / 掩码,返回 dict。"""
+    info = {"ip": "", "gw": "", "mask": ""}
+    code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
+    if code != 0:
+        return info
+    for line in out.splitlines():
+        s = line.strip()
+        low = s.lower()
+        if not s or "配置" in s and '"' in s:
+            continue
+        # IP 地址 / IPv4 Address(用 low 小写匹配,避免 "IP" 大小写不匹配)
+        if ("ip 地址" in low or "ip address" in low or "ipv4 address" in low) and ":" in s:
+            val = s.split(":", 1)[1].split("(")[0].strip()
+            if _looks_like_ip(val):
+                info["ip"] = val
+        # 默认网关 / Default Gateway
+        elif ("默认网关" in s or "default gateway" in low) and ":" in s:
+            val = s.split(":", 1)[1].strip()
+            if _looks_like_ip(val):
+                info["gw"] = val
+        # 子网前缀 / 子网掩码
+        elif "子网前缀" in s or "subnet prefix" in low:
+            # 形如 10.55.222.0/24 (掩码 255.255.255.0)
+            if "/" in s:
+                seg = s[s.index("/"):]
+                seg = seg.split()[0]
+                try:
+                    info["mask"] = str(ipaddress.ip_network("0.0.0.0" + seg, strict=False).netmask)
+                except Exception:
+                    pass
+            elif ":" in s:
+                val = s.split(":", 1)[1].split("(")[0].strip()
+                if _looks_like_ip(val):
+                    info["mask"] = val
+    return info
+
+
+def _looks_like_ip(s):
+    parts = s.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        return all(0 <= int(p) <= 255 for p in parts)
+    except ValueError:
+        return False
+
+
+def normalize_mask(value):
+    """将 /24、24 或点分掩码统一为点分掩码；无效时返回 None。"""
+    text = value.strip()
+    if text.startswith("/"):
+        text = text[1:]
+    try:
+        if text.isdigit():
+            prefix = int(text)
+            if not 0 <= prefix <= 32:
+                return None
+            return str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}").netmask)
+        return str(ipaddress.IPv4Network(f"0.0.0.0/{text}").netmask)
+    except ValueError:
+        return None
+
+
+def get_dns(name):
+    """获取指定网卡的 DNS 服务器。返回字符串(多个用逗号分隔),自动获取时返回空。"""
+    code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
+    if code != 0:
+        return ""
+    dns = []
+    collecting = False
+    for line in out.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        # DNS 标题行后的缩进行通常是第二、第三个 DNS 地址。
+        if "dns" in low and ("server" in low or "服务器" in s):
+            collecting = True
+            if ":" not in s:
+                continue
+            val = s.split(":", 1)[1].strip()
+            for ip in val.split():
+                ip = ip.strip()
+                if ip and _looks_like_ip(ip):
+                    dns.append(ip)
+            continue
+        if collecting and _looks_like_ip(s):
+            dns.append(s)
+            continue
+        collecting = False
+    return ", ".join(dict.fromkeys(dns))
+
+
+def get_dhcp_enabled(name):
+    """判断指定网卡的 IP 是否由 DHCP 自动获取。返回 True/False/None(未知)。"""
+    code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        s = line.strip()
+        low = s.lower()
+        if "dhcp" in low and ("启用" in s or "enabled" in low):
+            if ":" in s:
+                val = s.split(":", 1)[1].strip()
+            else:
+                parts = s.split()
+                val = parts[-1] if parts else ""
+            return val.lower() in ("是", "yes", "true", "1", "enabled")
+    return None
+
+
+def get_dns_dhcp(name):
+    """判断指定网卡的 DNS 是否由 DHCP 自动获取。返回 True/False/None(未知)。"""
+    code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
+    if code != 0:
+        return None
+    for line in out.splitlines():
+        s = line.strip()
+        if "dns" not in s.lower():
+            continue
+        # 通过 DHCP 配置的 DNS / 静态配置的 DNS
+        if "dhcp" in s.lower():
+            return True
+        if "静态" in s or "static" in s.lower():
+            return False
+    return None
+
+
+# ---------------------------------------------------------------- CIDR 处理
+def cidr_to_mask(cidr):
+    """把 '10.0.0.0/8' 转为 ('10.0.0.0', '255.0.0.0')。失败返回 None。"""
+    try:
+        net = ipaddress.ip_network(cidr.strip(), strict=False)
+        return str(net.network_address), str(net.netmask)
+    except ValueError:
+        return None
+
+
+def describe_network(cidr):
+    """解析网段,返回描述文本(只含客观数据,不做 A/B/C 分类)。失败返回错误提示。
+
+    例: '192.168.232.115/24' -> '192.168.232.0 ~ 192.168.232.255  共 256 个 IP  |  /24  掩码 255.255.255.0'
+    """
+    s = cidr.strip()
+    if not s:
+        return ""
+    try:
+        net = ipaddress.ip_network(s, strict=False)
+    except ValueError:
+        return f"✗ 无效网段: {s}"
+    start = str(net.network_address)
+    end = str(net.broadcast_address)
+    count = net.num_addresses
+    prefix = net.prefixlen
+    mask = str(net.netmask)
+    return f"{start} ~ {end}  共 {count} 个 IP  |  /{prefix}  掩码 {mask}"
+
+
+# ---------------------------------------------------------------- 路由操作
+def add_route(cidr, gateway, if_index=None):
+    """按 CIDR 添加路由(正确换算掩码)。"""
+    parsed = cidr_to_mask(cidr)
+    if not parsed:
+        return (1, "", f"无效网段: {cidr}")
+    network, mask = parsed
+    cmd = ["route", "add", network, "mask", mask, gateway]
+    if if_index is not None:
+        cmd += ["if", str(if_index)]
+    return run(cmd)
+
+
+def del_route(cidr, gateway=None, if_index=None):
+    """按网络、掩码、网关和接口精确删除路由，避免误删同目标路由。"""
+    parsed = cidr_to_mask(cidr)
+    if not parsed:
+        return (1, "", f"无效网段: {cidr}")
+    network, mask = parsed
+    cmd = ["route", "delete", network, "mask", mask]
+    if gateway:
+        cmd.append(gateway)
+    if if_index is not None:
+        cmd += ["if", str(if_index)]
+    return run(cmd)
+
+
+def list_routes():
+    """解析 'route print' 的 IPv4 活动路由,返回列表 dict。
+
+    每条: {dest, mask, gateway, interface, metric, cidr}
+    """
+    code, out, _ = run(["route", "print"])
+    routes = []
+    if code != 0:
+        return routes
+    lines = out.splitlines()
+    in_ipv4 = False
+    in_active = False
+    for line in lines:
+        s = line.strip()
+        low = s.lower()
+        if "ipv4" in low and ("路由表" in s or "route table" in low):
+            in_ipv4 = True
+            in_active = False
+            continue
+        if in_ipv4 and (s.startswith("活动路由") or low.startswith("active routes")):
+            in_active = True
+            continue
+        if in_active and (s.startswith("永久路由") or low.startswith("persistent routes")):
+            break
+        if in_active and s.startswith("====") and routes:
+            break
+        if not (in_ipv4 and in_active):
+            continue
+        # 数据行: 目标  掩码  网关  接口  跃点数
+        parts = s.split()
+        if len(parts) < 4:
+            continue
+        if not _looks_like_ip(parts[0]):
+            continue
+        mask = parts[1]
+        if not _looks_like_ip(mask):
+            continue
+        gateway = parts[2]
+        interface = parts[3]
+        metric = parts[4] if len(parts) >= 5 else ""
+        try:
+            cidr = str(ipaddress.ip_network(f"{parts[0]}/{mask}", strict=False))
+        except ValueError:
+            cidr = parts[0]
+        routes.append({
+            "dest": parts[0], "mask": mask, "gateway": gateway,
+            "interface": interface, "metric": metric, "cidr": cidr,
+        })
+    return routes
+
+
+def route_exists(cidr, gateway=None):
+    """判断活动路由表中是否已经存在相同目标、掩码和可选网关。"""
+    parsed = cidr_to_mask(cidr)
+    if not parsed:
+        return False
+    network, mask = parsed
+    for item in list_routes():
+        if item["dest"] != network or item["mask"] != mask:
+            continue
+        if gateway is None or item["gateway"] == gateway:
+            return True
+    return False
+
+
+def get_intra_routes(intra_gw):
+    """筛出「走内网网关」的路由(即通过网线出去的内网网段)。"""
+    result = []
+    for r in list_routes():
+        if r["gateway"] == intra_gw and r["dest"] != "0.0.0.0":
+            result.append(r)
+    return result
+
+
+def get_ipv4_route_table_text():
+    """返回 'route print' 中 IPv4 活动路由表的原始文本(供界面展示)。"""
+    code, out, _ = run(["route", "print"])
+    if code != 0:
+        return "无法读取路由表"
+    lines = out.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if "IPv4" in line and ("路由表" in line or "Route Table" in line):
+            start = i
+            break
+    if start is None:
+        return "未找到 IPv4 路由表"
+    # 从表头之后取,遇到 IPv6 或结束停止
+    result = []
+    for line in lines[start:]:
+        if ("IPv6" in line and "路由" in line) or ("IPv6" in line and "Route" in line):
+            break
+        result.append(line)
+    return "\n".join(result)
+
+
+# ---------------------------------------------------------------- 配置读写
+def load_cfg():
+    if os.path.exists(CFG_FILE):
+        try:
+            with open(CFG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_cfg(cfg):
+    try:
+        with open(CFG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        messagebox.showwarning("提示", f"保存配置失败:\n{e}")
+
+
+# ---------------------------------------------------------------- 界面
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("双网卡路由分流工具")
+        root.geometry("840x720")
+        root.minsize(820, 680)
+
+        self.wifi_name = tk.StringVar()
+        self.intra_name = tk.StringVar()
+        self.wifi_gw = tk.StringVar()
+        self.intra_gw = tk.StringVar()
+        self.wifi_ip = tk.StringVar()
+        self.intra_ip = tk.StringVar()
+        self.wifi_mask = tk.StringVar()
+        self.intra_mask = tk.StringVar()
+        self.wifi_dns = tk.StringVar()
+        self.intra_dns = tk.StringVar()
+        self.wifi_link_state = tk.StringVar(value="未选择")
+        self.intra_link_state = tk.StringVar(value="未选择")
+        self.status_var = tk.StringVar(value="未开启")
+        # 记录本工具管理的路由(开启时写入),用于关闭时准确删除
+        self.managed_routes = []
+        self.wifi_metric_state = None
+
+        self.build_ui()
+        self.load_adapters()
+        self.restore_cfg()
+        self.refresh_interfaces()
+        self._bind_auto_save()
+
+    def _bind_auto_save(self):
+        """给所有输入变量绑定 trace,任一变化即实时保存配置。"""
+        for var in (self.wifi_name, self.intra_name, self.wifi_gw,
+                    self.intra_gw, self.wifi_ip, self.intra_ip,
+                    self.wifi_mask, self.intra_mask,
+                    self.wifi_dns, self.intra_dns):
+            var.trace_add("write", lambda *a: self.save())
+        # 网卡切换时刷新 IP 来源状态
+        self.wifi_combo.bind("<<ComboboxSelected>>", lambda e: self._on_adapter_selected("wifi"))
+        self.intra_combo.bind("<<ComboboxSelected>>", lambda e: self._on_adapter_selected("intra"))
+
+    def _on_adapter_selected(self, which):
+        """网卡切换后:重新填充该网卡地址并刷新 IP 来源标签。"""
+        variables = (
+            (self.wifi_ip, self.wifi_mask, self.wifi_gw, self.wifi_dns)
+            if which == "wifi"
+            else (self.intra_ip, self.intra_mask, self.intra_gw, self.intra_dns)
+        )
+        for var in variables:
+            var.set("")
+        self.refresh_interfaces()
+
+    # ---------- UI ----------
+    def build_ui(self):
+        pad = {"padx": 10, "pady": 5}
+
+        tip = tk.Label(
+            self.root,
+            text="内网走网线 · 外网走 WiFi  ·  所有字段均可手动修改（需管理员运行）",
+            fg="#555", anchor="w",
+        )
+        tip.pack(fill="x", padx=12, pady=(10, 2))
+
+        # 网卡 + IP/网关 表格
+        frm = tk.LabelFrame(self.root, text="网卡与地址配置")
+        frm.pack(fill="x", **pad)
+
+        headers = ["外网网卡 (WiFi)", "内网网卡 (网线)"]
+        for col, h in enumerate(headers):
+            tk.Label(frm, text=h, font=("", 9, "bold")).grid(
+                row=0, column=col + 1, sticky="w", padx=8, pady=(6, 2))
+
+        # 网卡名行
+        tk.Label(frm, text="网卡名:").grid(row=1, column=0, sticky="e", padx=8, pady=3)
+        self.wifi_combo = ttk.Combobox(frm, textvariable=self.wifi_name, state="readonly", width=26)
+        self.wifi_combo.grid(row=1, column=1, sticky="w", padx=8, pady=3)
+        self.intra_combo = ttk.Combobox(frm, textvariable=self.intra_name, state="readonly", width=26)
+        self.intra_combo.grid(row=1, column=2, sticky="w", padx=8, pady=3)
+
+        # IP 来源行:两个切换按钮(DHCP / 手动)
+        tk.Label(frm, text="IP 来源:").grid(row=2, column=0, sticky="e", padx=8, pady=3)
+        src_wifi = tk.Frame(frm)
+        src_wifi.grid(row=2, column=1, sticky="w", padx=8, pady=3)
+        self.btn_wifi_dhcp = ttk.Button(src_wifi, text="DHCP", width=10,
+                                        command=lambda: self._set_ip_mode("wifi", True))
+        self.btn_wifi_dhcp.pack(side="left", padx=(0, 2))
+        self.btn_wifi_manual = ttk.Button(src_wifi, text="手动", width=10,
+                                          command=lambda: self._set_ip_mode("wifi", False))
+        self.btn_wifi_manual.pack(side="left")
+
+        src_intra = tk.Frame(frm)
+        src_intra.grid(row=2, column=2, sticky="w", padx=8, pady=3)
+        self.btn_intra_dhcp = ttk.Button(src_intra, text="DHCP", width=10,
+                                         command=lambda: self._set_ip_mode("intra", True))
+        self.btn_intra_dhcp.pack(side="left", padx=(0, 2))
+        self.btn_intra_manual = ttk.Button(src_intra, text="手动", width=10,
+                                           command=lambda: self._set_ip_mode("intra", False))
+        self.btn_intra_manual.pack(side="left")
+
+        # IP 行(手动模式必填,用 * 标记)
+        tk.Label(frm, text="本机 IP *:").grid(row=3, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_ip = tk.Entry(frm, textvariable=self.wifi_ip, width=28)
+        self.e_wifi_ip.grid(row=3, column=1, sticky="w", padx=8, pady=3)
+        self.e_intra_ip = tk.Entry(frm, textvariable=self.intra_ip, width=28)
+        self.e_intra_ip.grid(row=3, column=2, sticky="w", padx=8, pady=3)
+
+        # 子网掩码行(支持 255.255.255.0、24、/24)
+        tk.Label(frm, text="子网掩码 *:").grid(row=4, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_mask = tk.Entry(frm, textvariable=self.wifi_mask, width=28)
+        self.e_wifi_mask.grid(row=4, column=1, sticky="w", padx=8, pady=3)
+        self.e_intra_mask = tk.Entry(frm, textvariable=self.intra_mask, width=28)
+        self.e_intra_mask.grid(row=4, column=2, sticky="w", padx=8, pady=3)
+
+        # 网关行(手动模式必填,用 * 标记)
+        tk.Label(frm, text="网关 *:").grid(row=5, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_gw = tk.Entry(frm, textvariable=self.wifi_gw, width=28)
+        self.e_wifi_gw.grid(row=5, column=1, sticky="w", padx=8, pady=3)
+        self.e_intra_gw = tk.Entry(frm, textvariable=self.intra_gw, width=28)
+        self.e_intra_gw.grid(row=5, column=2, sticky="w", padx=8, pady=3)
+
+        # DNS 行，多个地址使用逗号或空格分隔
+        tk.Label(frm, text="DNS（可多个）:").grid(row=6, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_dns = tk.Entry(frm, textvariable=self.wifi_dns, width=28)
+        self.e_wifi_dns.grid(row=6, column=1, sticky="w", padx=8, pady=3)
+        self.e_intra_dns = tk.Entry(frm, textvariable=self.intra_dns, width=28)
+        self.e_intra_dns.grid(row=6, column=2, sticky="w", padx=8, pady=3)
+
+        # 右侧按钮列:刷新 + 应用地址
+        btn_refresh = ttk.Button(frm, text="刷新网卡 / 自动填充地址", command=self.refresh_interfaces)
+        btn_refresh.grid(row=5, column=3, padx=8, pady=3)
+        btn_apply_addr = ttk.Button(frm, text="应用 IP/网关/DNS", command=self.apply_address)
+        btn_apply_addr.grid(row=6, column=3, padx=8, pady=3)
+
+        tk.Label(frm, text="连接状态:").grid(row=7, column=0, sticky="e", padx=8, pady=(3, 7))
+        tk.Label(frm, textvariable=self.wifi_link_state, anchor="w").grid(
+            row=7, column=1, sticky="w", padx=8, pady=(3, 7))
+        tk.Label(frm, textvariable=self.intra_link_state, anchor="w").grid(
+            row=7, column=2, sticky="w", padx=8, pady=(3, 7))
+
+        # 内网网段区
+        frm2 = tk.LabelFrame(
+            self.root,
+            text="内网网段（CIDR，一行一个。这些网段强制走网线。支持 /8 /16 /24 任意掩码）",
+        )
+        frm2.pack(fill="both", expand=True, **pad)
+        self.net_txt = tk.Text(frm2, height=7, width=40)
+        self.net_txt.pack(fill="both", expand=True, padx=8, pady=6)
+
+        # 按钮行:自动识别靠左,快速填三大段靠右
+        btn_row = tk.Frame(frm2)
+        btn_row.pack(fill="x", padx=8, pady=(4, 4))
+        btn_hint = ttk.Button(btn_row, text="从系统路由表自动识别内网网段", command=self.auto_detect_networks)
+        btn_hint.pack(side="left")
+        btn_three = ttk.Button(btn_row, text="快速填入三个内网大段", command=self.fill_three_big_networks)
+        btn_three.pack(side="right")
+
+        # 实时网段换算提示区(Text 只读,可选中复制)
+        self.net_info = tk.Text(frm2, height=4, fg="#075", font=("Consolas", 9),
+                                wrap="none", state="disabled", relief="flat",
+                                background=self.root.cget("bg"))
+        self.net_info.pack(fill="x", padx=8, pady=(0, 4))
+        # 监听文本框内容变化,实时刷新提示
+        self.net_txt.bind("<KeyRelease>", lambda e: self.update_net_info())
+
+        # 状态 + 按钮
+        frm3 = tk.Frame(self.root)
+        frm3.pack(fill="x", **pad)
+
+        tk.Label(frm3, text="状态:").pack(side="left")
+        tk.Label(frm3, textvariable=self.status_var, fg="#c00", font=("", 10, "bold")).pack(side="left", padx=6)
+
+        btn_on = ttk.Button(frm3, text="开启分流", command=self.enable)
+        btn_on.pack(side="right", padx=4)
+        btn_off = ttk.Button(frm3, text="关闭分流", command=self.disable)
+        btn_off.pack(side="right", padx=4)
+        btn_test = ttk.Button(frm3, text="测试连接", command=self.test_connection)
+        btn_test.pack(side="right", padx=4)
+        btn_route = ttk.Button(frm3, text="常用命令查看", command=self.show_route_table)
+        btn_route.pack(side="right", padx=4)
+
+        # 日志
+        self.log = tk.Text(self.root, height=7, width=40, state="disabled", bg="#f7f7f7")
+        self.log.pack(fill="both", padx=12, pady=(0, 10))
+
+    # ---------- 逻辑 ----------
+    def log_msg(self, msg):
+        self.log.configure(state="normal")
+        self.log.insert("end", msg + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def load_adapters(self):
+        names = get_adapter_names()
+        self.wifi_combo["values"] = names
+        self.intra_combo["values"] = names
+
+    def refresh_interfaces(self):
+        self.load_adapters()
+        self.wifi_link_state.set(
+            get_adapter_state(self.wifi_name.get()) if self.wifi_name.get() else "未选择")
+        self.intra_link_state.set(
+            get_adapter_state(self.intra_name.get()) if self.intra_name.get() else "未选择")
+        groups = (
+            (self.wifi_name.get(), self.wifi_ip, self.wifi_mask, self.wifi_gw, self.wifi_dns),
+            (self.intra_name.get(), self.intra_ip, self.intra_mask, self.intra_gw, self.intra_dns),
+        )
+        for name, ip_var, mask_var, gw_var, dns_var in groups:
+            if not name:
+                continue
+            info = get_if_info(name)
+            current_dns = get_dns(name)
+            dhcp = get_dhcp_enabled(name)
+            # DHCP 字段只读，应始终显示系统当前值；手动字段仅在为空时自动填充。
+            values = (
+                (ip_var, info.get("ip", "")),
+                (mask_var, info.get("mask", "")),
+                (gw_var, info.get("gw", "")),
+                (dns_var, current_dns),
+            )
+            for var, value in values:
+                if dhcp is True or not var.get():
+                    var.set(value)
+        self._update_ip_source()
+        self.log_msg("已刷新网卡地址；多个 DNS 会用逗号同时显示。")
+
+    def _update_ip_source(self):
+        """检测每块网卡的 IP 来源,高亮对应按钮并锁定/解锁 IP/网关/DNS 框。"""
+        groups = (
+            (self.wifi_name, self.btn_wifi_dhcp, self.btn_wifi_manual,
+             self.e_wifi_ip, self.e_wifi_mask, self.e_wifi_gw, self.e_wifi_dns),
+            (self.intra_name, self.btn_intra_dhcp, self.btn_intra_manual,
+             self.e_intra_ip, self.e_intra_mask, self.e_intra_gw, self.e_intra_dns),
+        )
+        for var, btn_dhcp, btn_manual, ip_entry, mask_entry, gw_entry, dns_entry in groups:
+            name = var.get()
+            if not name:
+                continue
+            dhcp = get_dhcp_enabled(name)
+            if dhcp is True:
+                self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=True)
+                ip_entry.config(state="readonly")
+                mask_entry.config(state="readonly")
+                gw_entry.config(state="readonly")
+                dns_entry.config(state="readonly")
+            else:
+                self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=False)
+                ip_entry.config(state="normal")
+                mask_entry.config(state="normal")
+                gw_entry.config(state="normal")
+                dns_entry.config(state="normal")
+
+    @staticmethod
+    def _highlight_mode(btn_dhcp, btn_manual, dhcp_is_on):
+        """高亮当前 IP 来源模式按钮。"""
+        if dhcp_is_on:
+            btn_dhcp.config(text="DHCP ✓")
+            btn_manual.config(text="手动")
+        else:
+            btn_dhcp.config(text="DHCP")
+            btn_manual.config(text="手动 ✓")
+
+    def _set_ip_mode(self, which, use_dhcp):
+        """切换某块网卡的 IP 来源:use_dhcp=True 切 DHCP,False 切手动静态。"""
+        if not is_admin():
+            messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
+            return
+        name = self.wifi_name.get() if which == "wifi" else self.intra_name.get()
+        if not name:
+            messagebox.showwarning("提示", "请先选择网卡。")
+            return
+
+        if use_dhcp:
+            # 切到 DHCP:IP/网关/DNS 全部自动获取
+            code, out, err = run(["netsh", "interface", "ip", "set", "address",
+                                  "name=" + name, "dhcp"])
+            if code != 0:
+                self.log_msg(f"✗ {name} 切换到 DHCP 失败: {err or out}")
+                return
+            # DNS 也切 DHCP
+            run(["netsh", "interface", "ipv4", "set", "dnsservers",
+                 "name=" + name, "source=dhcp"])
+            self.log_msg(f"✓ {name} 已切换到 DHCP 自动获取(IP/网关/DNS 全自动)")
+        else:
+            # 切到手动:需要 IP、掩码和网关
+            ip_val = (self.wifi_ip.get() if which == "wifi" else self.intra_ip.get()).strip()
+            mask_raw = (self.wifi_mask.get() if which == "wifi" else self.intra_mask.get()).strip()
+            gw_val = (self.wifi_gw.get() if which == "wifi" else self.intra_gw.get()).strip()
+            mask_val = normalize_mask(mask_raw)
+            if not _looks_like_ip(ip_val) or not mask_val or not _looks_like_ip(gw_val):
+                messagebox.showwarning("提示", "切到手动需要填写有效的本机 IP、子网掩码和网关。")
+                return
+            code, out, err = run(["netsh", "interface", "ip", "set", "address",
+                                  "name=" + name, "static", ip_val,
+                                  mask_val, gw_val])
+            if code != 0:
+                self.log_msg(f"✗ {name} 切换到手动失败: {err or out}")
+                return
+            if which == "wifi":
+                self.wifi_mask.set(mask_val)
+            else:
+                self.intra_mask.set(mask_val)
+            self.log_msg(f"✓ {name} 已切换到手动静态(IP={ip_val} 掩码={mask_val} 网关={gw_val})")
+
+        # 刷新界面状态
+        self.refresh_interfaces()
+
+    def apply_address(self):
+        """应用 IP / 网关 / DNS 设置。由「应用 IP/网关/DNS」按钮调用。
+
+        规则:
+        - DHCP 网卡:跳过(IP/网关/DNS 都自动分配,不手动设)
+        - 手动网卡:设置静态 IP、掩码和网关;DNS 留空时改为 DHCP
+        - 多个 DNS 使用逗号或空格分隔，按填写顺序设置
+        """
+        if not is_admin():
+            messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
+            return
+        wifi_name = self.wifi_name.get()
+        intra_name = self.intra_name.get()
+        if wifi_name and intra_name and wifi_name.casefold() == intra_name.casefold():
+            messagebox.showerror("网卡选择错误", "外网网卡和内网网卡不能是同一块网卡。")
+            return
+        self.log_msg("=" * 40)
+        self.log_msg("应用 IP / 网关 / DNS 设置...")
+
+        configs = [
+            ("WiFi", self.wifi_name.get(), self.wifi_ip.get(),
+             self.wifi_mask.get(), self.wifi_gw.get(), self.wifi_dns.get(), self.wifi_mask),
+            ("内网", self.intra_name.get(), self.intra_ip.get(),
+             self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
+        ]
+        for label, name, ip_val, mask_raw, gw_val, dns_val, mask_var in configs:
+            if not name:
+                continue
+            # DHCP 网卡:IP/网关/DNS 全自动,跳过手动设置
+            if get_dhcp_enabled(name) is True:
+                self.log_msg(f"  {label}[{name}] DHCP 自动获取,跳过手动设置")
+                continue
+
+            ip_val = ip_val.strip()
+            mask_val = normalize_mask(mask_raw)
+            gw_val = gw_val.strip()
+
+            if not _looks_like_ip(ip_val):
+                self.log_msg(f"  ✗ {label}[{name}]: 本机 IP 必须填写(手动网卡)")
+                continue
+            if not mask_val:
+                self.log_msg(f"  ✗ {label}[{name}]: 子网掩码无效，可填写 /24、24 或 255.255.255.0")
+                continue
+            if not _looks_like_ip(gw_val):
+                self.log_msg(f"  ✗ {label}[{name}]: 网关必须填写(手动网卡)")
+                continue
+
+            # 设置静态 IP + 掩码 + 网关
+            code, out, err = run(["netsh", "interface", "ip", "set", "address",
+                                  "name=" + name, "static", ip_val,
+                                  mask_val, gw_val])
+            if code == 0:
+                mask_var.set(mask_val)
+                self.log_msg(f"  ✓ {label}[{name}]: IP={ip_val} 掩码={mask_val} 网关={gw_val}")
+            else:
+                self.log_msg(f"  ✗ {name} 设置 IP/网关失败: {err or out}")
+                continue
+
+            # 设置 DNS:留空时自动获取；非空但含非法地址时不修改现有 DNS。
+            dns_clean = dns_val.strip()
+            dns_list = [d.strip() for d in dns_clean.replace(",", " ").split() if d.strip()]
+            invalid_dns = [d for d in dns_list if not _looks_like_ip(d)]
+            valid_dns = list(dict.fromkeys(d for d in dns_list if _looks_like_ip(d)))
+
+            if invalid_dns:
+                self.log_msg(f"  ✗ {label}[{name}]: DNS 地址无效，未修改: {', '.join(invalid_dns)}")
+            elif not valid_dns:
+                code, out, err = run(["netsh", "interface", "ipv4", "set", "dnsservers",
+                                      "name=" + name, "source=dhcp"])
+                if code == 0:
+                    self.log_msg(f"  {label}[{name}]: DNS 留空 → 已设为自动分配")
+                else:
+                    self.log_msg(f"  ✗ {name} 设 DNS 自动失败: {err or out}")
+            else:
+                first = valid_dns[0]
+                code, out, err = run(["netsh", "interface", "ipv4", "set", "dnsservers",
+                                      "name=" + name, "source=static", "address=" + first,
+                                      "validate=no"])
+                if code != 0:
+                    self.log_msg(f"  ✗ {name} 设置首选 DNS {first} 失败: {err or out}")
+                    continue
+                self.log_msg(f"  ✓ {label}[{name}]: 首选 DNS={first}")
+                for i, ip in enumerate(valid_dns[1:], start=2):
+                    cmd = ["netsh", "interface", "ipv4", "add", "dnsservers",
+                           "name=" + name, "address=" + ip, "index=" + str(i), "validate=no"]
+                    code, out, err = run(cmd)
+                    if code == 0:
+                        self.log_msg(f"  ✓ {label}[{name}]: 备用 DNS {i - 1}={ip}")
+                    else:
+                        self.log_msg(f"  ✗ {name} 设 DNS {ip} 失败: {err or out}")
+
+        self.save()
+
+    def auto_detect_networks(self):
+        """从系统路由表识别「走内网网关」的网段,合并到文本框(只去重,保留子集)。"""
+        intra_gw = self.intra_gw.get()
+        if not intra_gw:
+            messagebox.showwarning("提示", "请先填内网网关(或点刷新自动填充)。")
+            return
+        routes = get_intra_routes(intra_gw)
+        if not routes:
+            self.log_msg("未在路由表里找到匹配内网网关的路由。")
+            return
+        # 收集路由表里的 CIDR,排除默认路由
+        scanned = []
+        for r in routes:
+            if r["dest"] == "0.0.0.0":
+                continue
+            scanned.append(r["cidr"])
+
+        # 合并:路由表扫描结果 + 文本框已有内容,只去重(保留子集),再统一排序
+        existing = self.get_networks()
+        merged = []
+        seen = set()
+        for n in scanned + existing:
+            if n not in seen:
+                seen.add(n)
+                merged.append(n)
+        merged = self._sort_networks(merged)
+
+        # 写回文本框
+        self.net_txt.delete("1.0", "end")
+        self.net_txt.insert("1.0", "\n".join(merged))
+        self.update_net_info()
+        self.log_msg("已合并内网网段(仅去重+排序):\n  " + "\n  ".join(merged))
+        self.save()
+
+    def fill_three_big_networks(self):
+        """快速追加 RFC 1918 三个私网大段(与已有内容合并,只去重,统一排序)。"""
+        three = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+        existing = self.get_networks()
+        merged = []
+        seen = set()
+        for n in three + existing:
+            if n not in seen:
+                seen.add(n)
+                merged.append(n)
+        merged = self._sort_networks(merged)
+        self.net_txt.delete("1.0", "end")
+        self.net_txt.insert("1.0", "\n".join(merged))
+        self.update_net_info()
+        self.log_msg("已追加三个内网大段(仅去重+排序):\n  " + "\n  ".join(merged))
+        self.save()
+
+    @staticmethod
+    def _collapse_networks(nets):
+        """对 CIDR 列表去重,并移除被更大网段完全包含的子集。"""
+        unique = []
+        for n in nets:
+            try:
+                net = ipaddress.ip_network(n, strict=False)
+            except ValueError:
+                continue
+            # 去重
+            if net in unique:
+                continue
+            # 若已被某个更宽网段包含,则跳过
+            if any(existing.supernet_of(net) for existing in unique):
+                continue
+            # 移除已有的更小子集
+            unique = [x for x in unique if not net.supernet_of(x)]
+            unique.append(net)
+        return sorted([str(x) for x in unique])
+
+    def get_networks(self):
+        """读取网段文本框,返回规范化后的 CIDR 列表(去重、裸IP自动补/32)。"""
+        raw = self.net_txt.get("1.0", "end")
+        nets = []
+        seen = set()
+        for line in raw.replace(",", "\n").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            # 规范化为标准 CIDR(裸 IP 自动补 /32,去掉歧义)
+            norm = self._normalize_cidr(line)
+            if norm is None:
+                # 完全非法的输入,保留原样以便用户看到并修正
+                if line not in seen:
+                    seen.add(line)
+                    nets.append(line)
+                continue
+            if norm in seen:
+                continue
+            seen.add(norm)
+            nets.append(norm)
+        return nets
+
+    @staticmethod
+    def _normalize_cidr(text):
+        """把输入规范化为标准 CIDR 字符串;裸 IP 补 /32;非法返回 None。"""
+        try:
+            net = ipaddress.ip_network(text.strip(), strict=False)
+        except ValueError:
+            return None
+        return str(net)
+
+    @staticmethod
+    def _sort_networks(nets):
+        """排序:按掩码从宽到窄(前缀长度从小到大 = 大段在前,精确IP在后)。"""
+        def key(n):
+            try:
+                net = ipaddress.ip_network(n.strip(), strict=False)
+                return (net.prefixlen, str(net.network_address))
+            except ValueError:
+                return (999, n)
+        return sorted(nets, key=key)
+
+    def enable(self):
+        if not is_admin():
+            messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
+            return
+        wifi = self.wifi_name.get()
+        intra = self.intra_name.get()
+        if not wifi or not intra:
+            messagebox.showwarning("提示", "请先选择外网网卡和内网网卡。")
+            return
+        if wifi.casefold() == intra.casefold():
+            messagebox.showerror("网卡选择错误", "外网网卡和内网网卡不能是同一块网卡。")
+            return
+        if self.managed_routes:
+            messagebox.showwarning("提示", "本工具已有正在管理的路由，请先关闭分流再重新开启。")
+            return
+        intra_gw = self.intra_gw.get()
+        if not _looks_like_ip(intra_gw):
+            messagebox.showwarning("提示", "请填写有效的内网网关。")
+            return
+
+        nets = self.get_networks()
+        if not nets:
+            messagebox.showwarning("提示", "请填写至少一个内网网段(或点“自动识别”按钮)。")
+            return
+        invalid_nets = [net for net in nets if cidr_to_mask(net) is None]
+        if invalid_nets:
+            messagebox.showerror("网段格式错误", "请修正以下网段:\n" + "\n".join(invalid_nets))
+            return
+
+        wifi_idx = get_if_index(wifi)
+        intra_idx = get_if_index(intra)
+        if wifi_idx is None or intra_idx is None:
+            messagebox.showerror("接口错误", "无法取得所选网卡的接口索引，请刷新网卡后重试。")
+            return
+
+        self.log_msg("=" * 40)
+        self.log_msg(f"开启分流 —— WiFi[{wifi}] idx={wifi_idx}  内网[{intra}] idx={intra_idx}")
+
+        # 1) 保存原始跃点设置，再让 WiFi 默认路由优先。
+        self.wifi_metric_state = get_interface_metric_state(wifi_idx)
+        code, out, err = set_interface_metric(wifi_idx, 10)
+        if code == 0:
+            self.log_msg("已设置 WiFi 默认路由优先(跃点 10)")
+        else:
+            self.log_msg(f"✗ 设置 WiFi 跃点失败: {err or out}")
+        self.save()
+
+        # 2) 只记录本工具实际新建的路由；已存在路由绝不纳入删除清单。
+        effective = 0
+        added = 0
+        for net in nets:
+            if route_exists(net, intra_gw):
+                self.log_msg(f"  - 路由 {net} -> {intra_gw} 已存在，保留但不接管")
+                effective += 1
+                continue
+            code, out, err = add_route(net, intra_gw, intra_idx)
+            if code == 0:
+                self.log_msg(f"  ✓ 添加内网路由 {net} -> {intra_gw}")
+                self.managed_routes.append({
+                    "cidr": net,
+                    "gateway": intra_gw,
+                    "if_index": intra_idx,
+                })
+                effective += 1
+                added += 1
+                self.save()
+            else:
+                low = (out + err).lower()
+                if "already exists" in low or "已存在" in low or "对象已存在" in low:
+                    self.log_msg(f"  - 路由 {net} 已存在，但不是本工具新建，不接管")
+                    effective += 1
+                else:
+                    self.log_msg(f"  ✗ 添加 {net} 失败: {err or out}")
+
+        if effective == len(nets):
+            self.status_var.set("已开启")
+        elif effective:
+            self.status_var.set("部分生效")
+        else:
+            self.status_var.set("开启失败")
+            if self.wifi_metric_state:
+                code, out, err = restore_interface_metric(
+                    self.wifi_metric_state.get("if_index"), self.wifi_metric_state)
+                if code == 0:
+                    self.log_msg("未添加任何路由，已自动恢复 WiFi 原始跃点")
+                    self.wifi_metric_state = None
+                else:
+                    self.log_msg(f"✗ 自动恢复 WiFi 跃点失败: {err or out}")
+        self.log_msg(f"完成：{effective}/{len(nets)} 条路由生效，其中本工具新建 {added} 条。")
+        self.save()
+
+    def disable(self):
+        if not is_admin():
+            messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
+            return
+        self.log_msg("=" * 40)
+        self.log_msg("关闭分流 —— 删除本次开启时添加的内网路由")
+
+        deleted = 0
+        failed = []
+        if not self.managed_routes:
+            self.log_msg("没有本工具新建的路由记录，不删除系统或其他软件的路由。")
+        for item in self.managed_routes:
+            if not isinstance(item, dict):
+                self.log_msg("  - 忽略旧版本的不安全路由记录")
+                continue
+            net = item.get("cidr", "")
+            gateway = item.get("gateway")
+            if_index = item.get("if_index")
+            code, out, err = del_route(net, gateway, if_index)
+            if code == 0:
+                self.log_msg(f"  ✓ 精确删除路由 {net} -> {gateway} if={if_index}")
+                deleted += 1
+            else:
+                low = (out + err).lower()
+                if "找不到" in low or "not found" in low or "cannot find" in low:
+                    self.log_msg(f"  - 路由 {net} 已不存在,跳过")
+                else:
+                    self.log_msg(f"  ✗ 删除 {net} 失败: {err or out}")
+                    failed.append(item)
+
+        self.managed_routes = failed
+
+        if self.wifi_metric_state:
+            wifi_idx = self.wifi_metric_state.get("if_index")
+            code, out, err = restore_interface_metric(wifi_idx, self.wifi_metric_state)
+            if code == 0:
+                self.log_msg("✓ 已恢复 WiFi 原始跃点设置")
+                self.wifi_metric_state = None
+            else:
+                self.log_msg(f"✗ 恢复 WiFi 跃点失败: {err or out}")
+
+        self.status_var.set("已关闭" if not failed else "关闭不完整")
+        self.log_msg(f"完成:共删除 {deleted} 条本工具创建的内网路由。")
+        self.save()
+
+    def test_connection(self):
+        """显示系统选路，并使用对应源 IP ping 内网网关和外网 DNS。"""
+        self.log_msg("=" * 40)
+        self.log_msg("测试连接...")
+
+        intra_gw = self.intra_gw.get()
+        tests = [
+            ("内网网关", intra_gw, self.intra_ip.get(), self.intra_name.get()),
+            ("外网 DNS", "223.5.5.5", self.wifi_ip.get(), self.wifi_name.get()),
+        ]
+        for label, target, source_ip, expected_name in tests:
+            if not _looks_like_ip(target):
+                self.log_msg(f"  - {label}: 未填写有效目标，跳过")
+                continue
+            selected = find_best_route(target)
+            if selected:
+                self.log_msg(
+                    f"  {label}选路: {target} -> {selected.get('interface')} "
+                    f"(源IP {selected.get('source')}, 网关 {selected.get('gateway')}, "
+                    f"路由 {selected.get('prefix')})"
+                )
+                if expected_name and str(selected.get("interface", "")).casefold() != expected_name.casefold():
+                    self.log_msg(f"    ! 实际接口与界面选择的 [{expected_name}] 不一致")
+            cmd = ["ping", "-4", "-n", "2", "-w", "2000"]
+            if _looks_like_ip(source_ip):
+                cmd += ["-S", source_ip]
+            else:
+                self.log_msg("    ! 缺少有效源 IP，本次 ping 无法绑定指定网卡")
+            code, out, _ = run(cmd + [target])
+            ok = code == 0 and "ttl=" in out.lower()
+            self.log_msg(f"    {'✓ 可达' if ok else '✗ 不可达'}" +
+                         (f"（绑定源 IP {source_ip}）" if _looks_like_ip(source_ip) else ""))
+
+    @staticmethod
+    def _disp_width(s):
+        """计算字符串的显示宽度:中文字符算 2,ASCII 算 1。"""
+        w = 0
+        for ch in s:
+            w += 2 if ord(ch) > 127 else 1
+        return w
+
+    @staticmethod
+    def _pad(s, width):
+        """按显示宽度右侧补齐到 width。"""
+        return s + " " * (width - App._disp_width(s))
+
+    @staticmethod
+    def _format_routes_text(routes):
+        """把解析后的路由列表格式化成对齐的纯文本。"""
+        headers = ["网络目标", "网络掩码", "网关", "接口", "跃点数"]
+        widths = [16, 16, 16, 16, 8]
+        lines = []
+        lines.append("  ".join(App._pad(h, w) for h, w in zip(headers, widths)))
+        lines.append("  ".join("-" * w for w in widths))
+        for r in routes:
+            row = [r["dest"], r["mask"], r["gateway"], r["interface"], r["metric"]]
+            lines.append("  ".join(App._pad(c, w) for c, w in zip(row, widths)))
+        return "\n".join(lines)
+
+    def _cmd_output(self, key):
+        """根据命令 key 返回要显示的文本。"""
+        def command_result(code, out, err):
+            if code == 0:
+                return out or "命令执行成功，但没有输出。"
+            detail = err or out or "系统没有返回详细错误。"
+            low = detail.casefold()
+            if "requires elevation" in low or "需要提升" in detail or "管理员" in detail:
+                return (
+                    "执行失败：该命令需要管理员权限。\n"
+                    "请关闭工具，然后右键选择“以管理员身份运行”。\n\n"
+                    f"系统返回：{detail}"
+                )
+            return f"执行失败（退出码 {code}）：\n{detail}"
+
+        if key == "route":
+            routes = list_routes()
+            if not routes:
+                return "无法读取路由表,请以管理员身份运行后再试。"
+            return self._format_routes_text(routes)
+        if key == "ipconfig":
+            code, out, err = run(["ipconfig", "/all"])
+            return command_result(code, out, err)
+        if key == "interfaces":
+            code, out, err = run(["netsh", "interface", "ipv4", "show", "interfaces"])
+            return command_result(code, out, err)
+        if key == "config":
+            code, out, err = run(["netsh", "interface", "ip", "show", "config"])
+            return command_result(code, out, err)
+        if key == "dns_cache":
+            code, out, err = run(["ipconfig", "/displaydns"])
+            return command_result(code, out, err)
+        return "未知命令"
+
+    def show_route_table(self):
+        """弹窗:常用网络命令查看器(路由表/ipconfig/网卡接口 等),可自由选择复制。"""
+        win = tk.Toplevel(self.root)
+        win.title("常用命令查看器")
+        win.geometry("860x560")
+
+        # 顶部:命令选择下拉框 + 说明
+        top = tk.Frame(win)
+        top.pack(fill="x", padx=8, pady=6)
+
+        commands = [
+            ("路由表 (route print)", "route"),
+            ("完整 IP 配置 (ipconfig /all)", "ipconfig"),
+            ("网卡接口列表 (netsh ... interfaces)", "interfaces"),
+            ("各网卡详细配置 (netsh ... config)", "config"),
+            ("DNS 解析缓存 (ipconfig /displaydns)", "dns_cache"),
+        ]
+        self.cmd_var = tk.StringVar(value=commands[0][0])
+
+        tk.Label(top, text="选择命令:").pack(side="left")
+        combo = ttk.Combobox(top, textvariable=self.cmd_var, state="readonly",
+                             values=[c[0] for c in commands], width=42)
+        combo.pack(side="left", padx=6)
+
+        # 文本显示区
+        txt = tk.Text(win, font=("Consolas", 10), wrap="none", state="normal")
+        txt.pack(side="left", fill="both", expand=True)
+        sb = tk.Scrollbar(win, command=txt.yview)
+        sb.pack(side="right", fill="y")
+        txt.configure(yscrollcommand=sb.set)
+
+        def render(*_):
+            # 找到当前选中的命令 key
+            label = self.cmd_var.get()
+            key = next((key for item_label, key in commands if item_label == label), "route")
+            txt.configure(state="normal")
+            txt.delete("1.0", "end")
+            txt.insert("1.0", self._cmd_output(key))
+            txt.configure(state="disabled")
+
+        combo.bind("<<ComboboxSelected>>", render)
+        render()
+
+    def update_net_info(self):
+        """实时显示网段文本框里每个网段的覆盖范围,并实时保存。"""
+        nets = self.get_networks()
+        self.net_info.configure(state="normal")
+        self.net_info.delete("1.0", "end")
+        if nets:
+            lines = [describe_network(n) for n in nets]
+            self.net_info.insert("1.0", "\n".join(lines))
+        self.net_info.configure(state="disabled")
+        self.save()
+
+    def save(self, auto=True):
+        """实时保存当前配置到文件(无弹窗)。"""
+        cfg = {
+            "wifi_name": self.wifi_name.get(),
+            "intra_name": self.intra_name.get(),
+            "wifi_gw": self.wifi_gw.get(),
+            "intra_gw": self.intra_gw.get(),
+            "wifi_ip": self.wifi_ip.get(),
+            "intra_ip": self.intra_ip.get(),
+            "wifi_mask": self.wifi_mask.get(),
+            "intra_mask": self.intra_mask.get(),
+            "wifi_dns": self.wifi_dns.get(),
+            "intra_dns": self.intra_dns.get(),
+            "networks": self.get_networks(),
+            "managed_routes": getattr(self, "managed_routes", []),
+            "wifi_metric_state": getattr(self, "wifi_metric_state", None),
+        }
+        save_cfg(cfg)
+
+    def restore_cfg(self):
+        cfg = load_cfg()
+        if not cfg:
+            return
+        self.wifi_name.set(cfg.get("wifi_name", ""))
+        self.intra_name.set(cfg.get("intra_name", ""))
+        self.wifi_gw.set(cfg.get("wifi_gw", ""))
+        self.intra_gw.set(cfg.get("intra_gw", ""))
+        self.wifi_ip.set(cfg.get("wifi_ip", ""))
+        self.intra_ip.set(cfg.get("intra_ip", ""))
+        self.wifi_mask.set(cfg.get("wifi_mask", ""))
+        self.intra_mask.set(cfg.get("intra_mask", ""))
+        self.wifi_dns.set(cfg.get("wifi_dns", ""))
+        self.intra_dns.set(cfg.get("intra_dns", ""))
+        nets = cfg.get("networks", [])
+        if nets:
+            self.net_txt.insert("1.0", "\n".join(nets))
+        # 仅接受新版的精确路由记录；旧版字符串记录无法证明归属，必须忽略。
+        raw_routes = cfg.get("managed_routes", [])
+        self.managed_routes = [
+            item for item in raw_routes
+            if isinstance(item, dict)
+            and cidr_to_mask(str(item.get("cidr", ""))) is not None
+            and _looks_like_ip(str(item.get("gateway", "")))
+            and isinstance(item.get("if_index"), int)
+        ]
+        metric_state = cfg.get("wifi_metric_state")
+        self.wifi_metric_state = (
+            metric_state
+            if isinstance(metric_state, dict) and isinstance(metric_state.get("if_index"), int)
+            else None
+        )
+
+        if self.wifi_name.get() and self.wifi_name.get().casefold() == self.intra_name.get().casefold():
+            self.intra_name.set("")
+            self.intra_ip.set("")
+            self.intra_mask.set("")
+            self.intra_gw.set("")
+            self.intra_dns.set("")
+            self.log_msg("检测到旧配置把内外网设为同一网卡，已清空内网网卡，请重新选择。")
+        if self.managed_routes or self.wifi_metric_state:
+            self.status_var.set("检测到上次未关闭")
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

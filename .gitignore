@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.venv/
+venv/
+
+_build/
+build/
+*.spec
+
+# 本机运行配置和打包产物通过 GitHub Releases 分发，不提交到源码仓库。
+route_config.json
+dist/
+
