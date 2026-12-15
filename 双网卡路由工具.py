@@ -573,6 +573,8 @@ class App:
         # 网卡枚举结果：真实名 -> 信息；下拉显示名 -> 真实名
         self.adapter_info = {}
         self.adapter_map = {}
+        # 本次运行已经自动修复过的网卡，避免反复重启造成循环
+        self._auto_repaired = set()
 
         self.build_ui()
         self.load_adapters()
@@ -624,7 +626,7 @@ class App:
         )
         for var in variables:
             var.set("")
-        self.refresh_interfaces()
+        self.refresh_interfaces(auto_repair=True)
 
     # ---------- UI ----------
     def build_ui(self):
@@ -702,7 +704,9 @@ class App:
         self.e_intra_dns.grid(row=6, column=2, sticky="w", padx=8, pady=3)
 
         # 右侧按钮列:刷新 + 应用地址
-        btn_refresh = ttk.Button(frm, text="刷新网卡 / 自动填充地址", command=self.refresh_interfaces)
+        btn_refresh = ttk.Button(
+            frm, text="刷新网卡 / 自动填充地址",
+            command=lambda: self.refresh_interfaces(auto_repair=True))
         btn_refresh.grid(row=5, column=3, padx=8, pady=3)
         btn_apply_addr = ttk.Button(frm, text="应用 IP/网关/DNS", command=self.apply_address)
         btn_apply_addr.grid(row=6, column=3, padx=8, pady=3)
@@ -810,7 +814,7 @@ class App:
                 return display
         return real_name
 
-    def refresh_interfaces(self):
+    def refresh_interfaces(self, auto_repair=False):
         self.load_adapters()
         # 状态变化后把下拉文字同步成最新显示名（可能带后缀，也可能去掉后缀）
         for var in (self.wifi_name, self.intra_name):
@@ -824,7 +828,11 @@ class App:
                 continue
             name = self._adapter_name(var)
             adapter = self.adapter_info.get(name)
-            state_var.set(adapter["status"] if adapter else get_adapter_state(name))
+            status = adapter["status"] if adapter else get_adapter_state(name)
+            state_var.set(status)
+            # 网卡恢复正常后允许下次再自动修复
+            if status != "已禁用" and not status.startswith("设备异常"):
+                self._auto_repaired.discard(name)
         groups = (
             (self._adapter_name(self.wifi_name), self.wifi_ip, self.wifi_mask,
              self.wifi_gw, self.wifi_dns),
@@ -847,8 +855,48 @@ class App:
             for var, value in values:
                 if dhcp is True or not var.get():
                     var.set(value)
+            if info.get("ip", "").startswith("169.254."):
+                self.log_msg(f"  ! {name} 只有 169.254 开头的临时地址，说明没从内网拿到 DHCP。")
+                self.log_msg("    请检查网线/交换机，或改「手动」填写内网 IP 与子网掩码。")
         self._update_ip_source()
         self.log_msg("已刷新网卡地址；多个 DNS 会用逗号同时显示。")
+        if auto_repair:
+            self._auto_repair_adapters()
+
+    def _auto_repair_adapters(self):
+        """所选网卡被禁用或设备报错时，自动尝试启用/重启一次，不用反复点按钮。
+
+        每块网卡在一次运行中只自动尝试一次，避免失败后反复重启形成循环。
+        """
+        for var, label in ((self.wifi_name, "外网"), (self.intra_name, "内网")):
+            name = self._adapter_name(var)
+            if not name:
+                continue
+            adapter = self.adapter_info.get(name)
+            if not adapter:
+                continue
+            status = adapter.get("status", "")
+            is_disabled = status == "已禁用"
+            is_error = status.startswith("设备异常")
+            if not (is_disabled or is_error):
+                continue
+            if name in self._auto_repaired:
+                continue
+            if not is_admin():
+                self.log_msg(f"  ! {label}网卡 {name} 当前为「{status}」，自动修复需要管理员权限。")
+                continue
+            self._auto_repaired.add(name)
+            self.log_msg(f"  {label}网卡 {name} 当前为「{status}」，自动尝试修复...")
+            if is_error:
+                code, out, err = restart_adapter(name, adapter.get("instance_id", ""))
+            else:
+                code, out, err = enable_adapter(name)
+            if code == 0:
+                self.log_msg("    ✓ 已自动下发命令，2 秒后刷新网卡列表")
+                self.root.after(2000, self.refresh_interfaces)
+            else:
+                self.log_msg(f"    ✗ 自动修复失败：{err or out}")
+                self.log_msg("      请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
 
     def _update_ip_source(self):
         """检测每块网卡的 IP 来源,高亮对应按钮并锁定/解锁 IP/网关/DNS 框。"""
