@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import messagebox, ttk
 
 try:
@@ -886,9 +887,18 @@ class App:
         """向右侧日志追加一行内容。"""
         self._log_append(msg + "\n")
 
+    def _log_width_chars(self):
+        """按日志框当前像素宽度算出能放多少个横线字符。"""
+        width = self.log.winfo_width()
+        if width <= 1:
+            # 窗口还没显示出来时先给个保守值，显示后会按实际宽度重算
+            return 20
+        char = max(1, tkfont.Font(font=self.log.cget("font")).measure("─"))
+        return max(6, (width - 14) // char)
+
     def log_rule(self, title):
         """先空一行，再用横线加标题切分本次操作。"""
-        self._log_append("\n" + "─" * 30 + "\n" + title + "\n")
+        self._log_append("\n" + "─" * self._log_width_chars() + "\n" + title + "\n")
 
     def load_adapters(self):
         """枚举网卡（含已禁用/设备异常），并记录「显示名 → 真实网卡名」映射。"""
