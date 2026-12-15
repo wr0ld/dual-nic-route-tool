@@ -111,7 +111,7 @@ IP 是 `169.254.x.x` 时会标注“自动私有地址，未拿到 DHCP”。
 10.211.1.8 10.211.133.8
 ```
 
-填写完成后点击 **应用 IP/网关/DNS**。
+填写完成后点击 **应用地址**。
 
 DNS 留空时，DNS 将设置为 DHCP 自动获取。DNS 非空但包含非法地址时，工具不会修改原有 DNS，并会在日志中显示错误。
 
@@ -234,13 +234,19 @@ dist\route_config.json
 使用 **测试连接** 查看 `223.5.5.5` 的实际接口和网关。还应检查内网网卡是否配置了不必要的默认网关，以及 VPN 是否安装了优先级更高的默认路由。
 
 ### DNS 只显示一个地址
-点击 **刷新网卡 / 自动填充地址**。新版会读取 DNS 标题行以及其后的缩进地址，并使用逗号同时显示所有 IPv4 DNS。
+点击 **刷新网卡**。新版会读取 DNS 标题行以及其后的缩进地址，并使用逗号同时显示所有 IPv4 DNS。
 
 ## 源码运行
 使用 Python 3 运行：
 
 ```powershell
 python .\双网卡路由工具.py
+```
+
+界面主题依赖 `sv-ttk`（可选，未安装时自动退回系统默认外观）：
+
+```powershell
+python -m pip install sv-ttk
 ```
 
 修改网络配置时，应在管理员 PowerShell 中执行。
@@ -264,6 +270,8 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
 `--uac-admin` 会给 EXE 内嵌 `requireAdministrator` 清单，双击即触发 UAC 提权。只有自己临时调试、不想看到提权框时才去掉它；直接运行源码不受影响，源码方式仍需在管理员终端中执行。
 
 重新打包前请确认旧 EXE 没有在运行，否则 PyInstaller 会报 `WinError 5` 拒绝访问（单文件版会残留子进程，可在任务管理器中结束）。
+
+PyInstaller 6 自带 `sv_ttk` hook，会自动打包主题的 `.tcl` 与图片文件；若使用更旧版本，请额外加 `--collect-data sv_ttk`。
 
 ## 项目文件
 ```latex

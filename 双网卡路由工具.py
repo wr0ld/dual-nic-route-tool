@@ -20,6 +20,11 @@ import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+try:
+    import sv_ttk  # 现代外观主题（可选依赖，缺失时自动退回系统默认外观）
+except ImportError:
+    sv_ttk = None
+
 CFG_FILE = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "route_config.json")
 
 
@@ -553,8 +558,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("840x930")
-        root.minsize(820, 800)
+        root.geometry("860x900")
+        root.minsize(820, 760)
 
         self.wifi_name = tk.StringVar()
         self.intra_name = tk.StringVar()
@@ -569,6 +574,12 @@ class App:
         self.wifi_link_state = tk.StringVar(value="未选择")
         self.intra_link_state = tk.StringVar(value="未选择")
         self.status_var = tk.StringVar(value="未开启")
+        # 先套主题再建控件，ttk 控件才会用新样式
+        if sv_ttk is not None:
+            try:
+                sv_ttk.set_theme("light", self.root)
+            except Exception:
+                pass
         # 记录本工具管理的路由(开启时写入),用于关闭时准确删除
         self.managed_routes = []
         self.wifi_metric_state = None
@@ -637,93 +648,93 @@ class App:
     def build_ui(self):
         pad = {"padx": 10, "pady": 5}
 
-        tip = tk.Label(
+        tip = ttk.Label(
             self.root,
             text="内网走网线 · 外网走 WiFi  ·  所有字段均可手动修改（需管理员运行）",
-            fg="#555", anchor="w",
+            foreground="#5f5f5f", anchor="w",
         )
         tip.pack(fill="x", padx=12, pady=(10, 2))
 
         # 网卡 + IP/网关 表格
-        frm = tk.LabelFrame(self.root, text="网卡与地址配置")
+        frm = ttk.LabelFrame(self.root, text="网卡与地址配置")
         frm.pack(fill="x", **pad)
 
         headers = ["外网网卡 (WiFi)", "内网网卡 (网线)"]
         for col, h in enumerate(headers):
-            tk.Label(frm, text=h, font=("", 9, "bold")).grid(
-                row=0, column=col + 1, sticky="w", padx=8, pady=(6, 2))
+            ttk.Label(frm, text=h, font=("", 10, "bold")).grid(
+                row=0, column=col + 1, sticky="w", padx=8, pady=(8, 4))
 
         # 网卡名行
-        tk.Label(frm, text="网卡名:").grid(row=1, column=0, sticky="e", padx=8, pady=3)
+        ttk.Label(frm, text="网卡名:").grid(row=1, column=0, sticky="e", padx=8, pady=3)
         self.wifi_combo = ttk.Combobox(frm, textvariable=self.wifi_name, state="readonly", width=26)
         self.wifi_combo.grid(row=1, column=1, sticky="w", padx=8, pady=3)
         self.intra_combo = ttk.Combobox(frm, textvariable=self.intra_name, state="readonly", width=26)
         self.intra_combo.grid(row=1, column=2, sticky="w", padx=8, pady=3)
 
         # IP 来源行:两个切换按钮(DHCP / 手动)
-        tk.Label(frm, text="IP 来源:").grid(row=2, column=0, sticky="e", padx=8, pady=3)
-        src_wifi = tk.Frame(frm)
+        ttk.Label(frm, text="IP 来源:").grid(row=2, column=0, sticky="e", padx=8, pady=3)
+        src_wifi = ttk.Frame(frm)
         src_wifi.grid(row=2, column=1, sticky="w", padx=8, pady=3)
         self.btn_wifi_dhcp = ttk.Button(src_wifi, text="DHCP", width=10,
                                         command=lambda: self._set_ip_mode("wifi", True))
-        self.btn_wifi_dhcp.pack(side="left", padx=(0, 2))
+        self.btn_wifi_dhcp.pack(side="left", padx=(0, 4))
         self.btn_wifi_manual = ttk.Button(src_wifi, text="手动", width=10,
                                           command=lambda: self._set_ip_mode("wifi", False))
         self.btn_wifi_manual.pack(side="left")
 
-        src_intra = tk.Frame(frm)
+        src_intra = ttk.Frame(frm)
         src_intra.grid(row=2, column=2, sticky="w", padx=8, pady=3)
         self.btn_intra_dhcp = ttk.Button(src_intra, text="DHCP", width=10,
                                          command=lambda: self._set_ip_mode("intra", True))
-        self.btn_intra_dhcp.pack(side="left", padx=(0, 2))
+        self.btn_intra_dhcp.pack(side="left", padx=(0, 4))
         self.btn_intra_manual = ttk.Button(src_intra, text="手动", width=10,
                                            command=lambda: self._set_ip_mode("intra", False))
         self.btn_intra_manual.pack(side="left")
 
         # IP 行(手动模式必填,用 * 标记)
-        tk.Label(frm, text="本机 IP *:").grid(row=3, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_ip = tk.Entry(frm, textvariable=self.wifi_ip, width=28)
+        ttk.Label(frm, text="本机 IP *:").grid(row=3, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_ip = ttk.Entry(frm, textvariable=self.wifi_ip, width=26)
         self.e_wifi_ip.grid(row=3, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_ip = tk.Entry(frm, textvariable=self.intra_ip, width=28)
+        self.e_intra_ip = ttk.Entry(frm, textvariable=self.intra_ip, width=26)
         self.e_intra_ip.grid(row=3, column=2, sticky="w", padx=8, pady=3)
 
         # 子网掩码行(支持 255.255.255.0、24、/24)
-        tk.Label(frm, text="子网掩码 *:").grid(row=4, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_mask = tk.Entry(frm, textvariable=self.wifi_mask, width=28)
+        ttk.Label(frm, text="子网掩码 *:").grid(row=4, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_mask = ttk.Entry(frm, textvariable=self.wifi_mask, width=26)
         self.e_wifi_mask.grid(row=4, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_mask = tk.Entry(frm, textvariable=self.intra_mask, width=28)
+        self.e_intra_mask = ttk.Entry(frm, textvariable=self.intra_mask, width=26)
         self.e_intra_mask.grid(row=4, column=2, sticky="w", padx=8, pady=3)
 
         # 网关行(手动模式必填,用 * 标记)
-        tk.Label(frm, text="网关 *:").grid(row=5, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_gw = tk.Entry(frm, textvariable=self.wifi_gw, width=28)
+        ttk.Label(frm, text="网关 *:").grid(row=5, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_gw = ttk.Entry(frm, textvariable=self.wifi_gw, width=26)
         self.e_wifi_gw.grid(row=5, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_gw = tk.Entry(frm, textvariable=self.intra_gw, width=28)
+        self.e_intra_gw = ttk.Entry(frm, textvariable=self.intra_gw, width=26)
         self.e_intra_gw.grid(row=5, column=2, sticky="w", padx=8, pady=3)
 
         # DNS 行，多个地址使用逗号或空格分隔
-        tk.Label(frm, text="DNS（可多个）:").grid(row=6, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_dns = tk.Entry(frm, textvariable=self.wifi_dns, width=28)
+        ttk.Label(frm, text="DNS（可多个）:").grid(row=6, column=0, sticky="e", padx=8, pady=3)
+        self.e_wifi_dns = ttk.Entry(frm, textvariable=self.wifi_dns, width=26)
         self.e_wifi_dns.grid(row=6, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_dns = tk.Entry(frm, textvariable=self.intra_dns, width=28)
+        self.e_intra_dns = ttk.Entry(frm, textvariable=self.intra_dns, width=26)
         self.e_intra_dns.grid(row=6, column=2, sticky="w", padx=8, pady=3)
 
         # 右侧按钮列:刷新 + 应用地址
         btn_refresh = ttk.Button(
-            frm, text="刷新网卡 / 自动填充地址",
+            frm, text="刷新网卡",
             command=lambda: self.refresh_interfaces(auto_repair=True))
         btn_refresh.grid(row=5, column=3, padx=8, pady=3)
-        btn_apply_addr = ttk.Button(frm, text="应用 IP/网关/DNS", command=self.apply_address)
+        btn_apply_addr = ttk.Button(frm, text="应用地址", command=self.apply_address)
         btn_apply_addr.grid(row=6, column=3, padx=8, pady=3)
 
-        tk.Label(frm, text="连接状态:").grid(row=7, column=0, sticky="e", padx=8, pady=(3, 7))
-        tk.Label(frm, textvariable=self.wifi_link_state, anchor="w").grid(
+        ttk.Label(frm, text="连接状态:").grid(row=7, column=0, sticky="e", padx=8, pady=(3, 7))
+        ttk.Label(frm, textvariable=self.wifi_link_state, anchor="w").grid(
             row=7, column=1, sticky="w", padx=8, pady=(3, 7))
-        tk.Label(frm, textvariable=self.intra_link_state, anchor="w").grid(
+        ttk.Label(frm, textvariable=self.intra_link_state, anchor="w").grid(
             row=7, column=2, sticky="w", padx=8, pady=(3, 7))
 
         # 网卡被禁用/设备异常时，可直接在这里启用或重启
-        tk.Label(frm, text="网卡操作:").grid(row=8, column=0, sticky="e", padx=8, pady=(0, 7))
+        ttk.Label(frm, text="网卡操作:").grid(row=8, column=0, sticky="e", padx=8, pady=(0, 7))
         ttk.Button(frm, text="启用 / 重启",
                    command=lambda: self.enable_selected_adapter("wifi")).grid(
             row=8, column=1, sticky="w", padx=8, pady=(0, 7))
@@ -732,23 +743,29 @@ class App:
             row=8, column=2, sticky="w", padx=8, pady=(0, 7))
 
         # 网卡详情（选中后自动显示）
-        frm_detail = tk.LabelFrame(self.root, text="网卡详情（随所选网卡自动更新）")
+        frm_detail = ttk.LabelFrame(self.root, text="网卡详情（随所选网卡自动更新）")
         frm_detail.pack(fill="x", **pad)
-        self.detail_txt = tk.Text(frm_detail, height=10, font=("Consolas", 9), wrap="none",
-                                  state="disabled", relief="flat", background="#fbfbfb")
+        self.detail_txt = tk.Text(
+            frm_detail, height=9, font=("Consolas", 9), wrap="none", state="disabled",
+            relief="flat", background="#ffffff", foreground="#1c1c1c",
+            highlightthickness=1, highlightbackground="#d9d9d9")
         self.detail_txt.pack(fill="x", padx=8, pady=6)
 
         # 内网网段区
-        frm2 = tk.LabelFrame(
+        frm2 = ttk.LabelFrame(
             self.root,
             text="内网网段（CIDR，一行一个。这些网段强制走网线。支持 /8 /16 /24 任意掩码）",
         )
         frm2.pack(fill="both", expand=True, **pad)
-        self.net_txt = tk.Text(frm2, height=7, width=40)
+        self.net_txt = tk.Text(
+            frm2, height=5, width=40, font=("Consolas", 10), wrap="none",
+            relief="flat", background="#ffffff", foreground="#1c1c1c",
+            insertbackground="#1c1c1c", highlightthickness=1,
+            highlightbackground="#d9d9d9")
         self.net_txt.pack(fill="both", expand=True, padx=8, pady=6)
 
         # 按钮行:自动识别靠左,快速填三大段靠右
-        btn_row = tk.Frame(frm2)
+        btn_row = ttk.Frame(frm2)
         btn_row.pack(fill="x", padx=8, pady=(4, 4))
         btn_hint = ttk.Button(btn_row, text="从系统路由表自动识别内网网段", command=self.auto_detect_networks)
         btn_hint.pack(side="left")
@@ -756,19 +773,21 @@ class App:
         btn_three.pack(side="right")
 
         # 实时网段换算提示区(Text 只读,可选中复制)
-        self.net_info = tk.Text(frm2, height=4, fg="#075", font=("Consolas", 9),
+        self.net_info = tk.Text(frm2, height=4, fg="#0a7d4f", font=("Consolas", 9),
                                 wrap="none", state="disabled", relief="flat",
+                                borderwidth=0, highlightthickness=0,
                                 background=self.root.cget("bg"))
         self.net_info.pack(fill="x", padx=8, pady=(0, 4))
         # 监听文本框内容变化,实时刷新提示
         self.net_txt.bind("<KeyRelease>", lambda e: self.update_net_info())
 
         # 状态 + 按钮
-        frm3 = tk.Frame(self.root)
+        frm3 = ttk.Frame(self.root)
         frm3.pack(fill="x", **pad)
 
-        tk.Label(frm3, text="状态:").pack(side="left")
-        tk.Label(frm3, textvariable=self.status_var, fg="#c00", font=("", 10, "bold")).pack(side="left", padx=6)
+        ttk.Label(frm3, text="状态:").pack(side="left")
+        ttk.Label(frm3, textvariable=self.status_var, foreground="#c0392b",
+                  font=("", 10, "bold")).pack(side="left", padx=6)
 
         btn_on = ttk.Button(frm3, text="开启分流", command=self.enable)
         btn_on.pack(side="right", padx=4)
@@ -780,7 +799,10 @@ class App:
         btn_route.pack(side="right", padx=4)
 
         # 日志
-        self.log = tk.Text(self.root, height=7, width=40, state="disabled", bg="#f7f7f7")
+        self.log = tk.Text(
+            self.root, height=5, width=40, state="disabled",
+            relief="flat", background="#ffffff", foreground="#1c1c1c",
+            highlightthickness=1, highlightbackground="#d9d9d9")
         self.log.pack(fill="both", padx=12, pady=(0, 10))
 
     # ---------- 逻辑 ----------
@@ -919,12 +941,11 @@ class App:
 
     def _render_adapter_details(self):
         """在详情区显示两块已选网卡的信息：连接名、型号、MAC、IP 等。"""
-        lines = []
+        blocks = []
         for label, var in (("外网网卡", self.wifi_name), ("内网网卡", self.intra_name)):
             name = self._adapter_name(var)
             if not name:
-                lines.append(f"{label}：未选择")
-                lines.append("")
+                blocks.append(f"{label}：未选择")
                 continue
             adapter = self.adapter_info.get(name, {})
             view = self.adapter_view.get(name, {})
@@ -933,12 +954,13 @@ class App:
             ip_text = (ip + prefix) if ip else "（无）"
             if ip.startswith("169.254."):
                 ip_text += "  ← 自动私有地址，未拿到 DHCP"
-            lines.append(f"{label}  {name}  「{adapter.get('status', '未知')}」  {adapter.get('speed') or '—'}")
-            lines.append(f"  型号: {adapter.get('desc') or '（未知）'}")
-            lines.append(f"  MAC: {adapter.get('mac') or '（未读取到）'}    接口索引: {adapter.get('if_index', '—')}")
-            lines.append(f"  IPv4: {ip_text}    网关: {view.get('gw') or '（无）'}    DNS: {view.get('dns') or '（无）'}")
-            lines.append("")
-        text = "\n".join(lines).rstrip()
+            blocks.append("\n".join([
+                f"{label}  {name}  「{adapter.get('status', '未知')}」  {adapter.get('speed') or '—'}",
+                f"  型号: {adapter.get('desc') or '（未知）'}",
+                f"  MAC: {adapter.get('mac') or '（未读取到）'}    接口索引: {adapter.get('if_index', '—')}",
+                f"  IPv4: {ip_text}    网关: {view.get('gw') or '（无）'}    DNS: {view.get('dns') or '（无）'}",
+            ]))
+        text = "\n\n".join(blocks).rstrip()
         self.detail_txt.configure(state="normal")
         self.detail_txt.delete("1.0", "end")
         self.detail_txt.insert("1.0", text)
@@ -1491,7 +1513,7 @@ class App:
         win.geometry("860x560")
 
         # 顶部:命令选择下拉框 + 说明
-        top = tk.Frame(win)
+        top = ttk.Frame(win)
         top.pack(fill="x", padx=8, pady=6)
 
         commands = [
@@ -1503,15 +1525,17 @@ class App:
         ]
         self.cmd_var = tk.StringVar(value=commands[0][0])
 
-        tk.Label(top, text="选择命令:").pack(side="left")
+        ttk.Label(top, text="选择命令:").pack(side="left")
         combo = ttk.Combobox(top, textvariable=self.cmd_var, state="readonly",
                              values=[c[0] for c in commands], width=42)
         combo.pack(side="left", padx=6)
 
         # 文本显示区
-        txt = tk.Text(win, font=("Consolas", 10), wrap="none", state="normal")
+        txt = tk.Text(win, font=("Consolas", 10), wrap="none", state="normal",
+                      relief="flat", background="#ffffff", foreground="#1c1c1c",
+                      highlightthickness=1, highlightbackground="#d9d9d9")
         txt.pack(side="left", fill="both", expand=True)
-        sb = tk.Scrollbar(win, command=txt.yview)
+        sb = ttk.Scrollbar(win, command=txt.yview)
         sb.pack(side="right", fill="y")
         txt.configure(yscrollcommand=sb.set)
 
