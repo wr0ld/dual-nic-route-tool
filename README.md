@@ -10,7 +10,7 @@ Windows 图形化双网卡路由配置工具，适用于以下场景：
 ## 下载
 + GitHub 项目主页：[wr0ld/dual-nic-route-tool](https://github.com/wr0ld/dual-nic-route-tool)
 + 最新版本下载：[GitHub Releases](https://github.com/wr0ld/dual-nic-route-tool/releases/latest)
-+ EXE 直接下载：[dual-nic-route-tool.exe](https://github.com/wr0ld/dual-nic-route-tool/releases/download/v1.0.0/dual-nic-route-tool.exe)
++ EXE 直接下载：[dual-nic-route-tool.exe](https://github.com/wr0ld/dual-nic-route-tool/releases/latest/download/dual-nic-route-tool.exe)
 
 下载 `dual-nic-route-tool.exe` 后，建议放入单独目录，双击运行并在 UAC 提示中点“是”。程序会在 EXE 同目录创建 `route_config.json`。
 
