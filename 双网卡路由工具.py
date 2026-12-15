@@ -614,7 +614,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("1320x900")
+        root.geometry("1320x930")
         root.minsize(1120, 700)
 
         self.wifi_name = tk.StringVar()
@@ -759,41 +759,42 @@ class App:
 
         # IP 行(手动模式必填,用 * 标记)
         ttk.Label(frm, text="本机 IP *:").grid(row=3, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_ip = ttk.Entry(frm, textvariable=self.wifi_ip, width=26)
+        self.e_wifi_ip = self._net_entry(frm, self.wifi_ip)
         self.e_wifi_ip.grid(row=3, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_ip = ttk.Entry(frm, textvariable=self.intra_ip, width=26)
+        self.e_intra_ip = self._net_entry(frm, self.intra_ip)
         self.e_intra_ip.grid(row=3, column=2, sticky="w", padx=8, pady=3)
 
         # 子网掩码行(支持 255.255.255.0、24、/24)
         ttk.Label(frm, text="子网掩码 *:").grid(row=4, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_mask = ttk.Entry(frm, textvariable=self.wifi_mask, width=26)
+        self.e_wifi_mask = self._net_entry(frm, self.wifi_mask)
         self.e_wifi_mask.grid(row=4, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_mask = ttk.Entry(frm, textvariable=self.intra_mask, width=26)
+        self.e_intra_mask = self._net_entry(frm, self.intra_mask)
         self.e_intra_mask.grid(row=4, column=2, sticky="w", padx=8, pady=3)
 
         # 网关行(手动模式必填,用 * 标记)
         ttk.Label(frm, text="网关 *:").grid(row=5, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_gw = ttk.Entry(frm, textvariable=self.wifi_gw, width=26)
+        self.e_wifi_gw = self._net_entry(frm, self.wifi_gw)
         self.e_wifi_gw.grid(row=5, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_gw = ttk.Entry(frm, textvariable=self.intra_gw, width=26)
+        self.e_intra_gw = self._net_entry(frm, self.intra_gw)
         self.e_intra_gw.grid(row=5, column=2, sticky="w", padx=8, pady=3)
 
         # DNS 行，多个地址使用逗号或空格分隔
         ttk.Label(frm, text="DNS（可多个）:").grid(row=6, column=0, sticky="e", padx=8, pady=3)
-        self.e_wifi_dns = ttk.Entry(frm, textvariable=self.wifi_dns, width=26)
+        self.e_wifi_dns = self._net_entry(frm, self.wifi_dns)
         self.e_wifi_dns.grid(row=6, column=1, sticky="w", padx=8, pady=3)
-        self.e_intra_dns = ttk.Entry(frm, textvariable=self.intra_dns, width=26)
+        self.e_intra_dns = self._net_entry(frm, self.intra_dns)
         self.e_intra_dns.grid(row=6, column=2, sticky="w", padx=8, pady=3)
 
-        # 右侧按钮列:刷新 + 应用地址
-        btn_refresh = ttk.Button(
-            frm, text="刷新网卡",
-            command=lambda: self.refresh_interfaces(auto_repair=True))
-        btn_refresh.grid(row=5, column=3, padx=8, pady=3)
-        btn_apply_addr = ttk.Button(frm, text="应用地址", command=self.apply_address)
-        btn_apply_addr.grid(row=6, column=3, padx=8, pady=3)
-        btn_auto = ttk.Button(frm, text="自动检测", command=self.auto_detect_adapters)
-        btn_auto.grid(row=7, column=3, padx=8, pady=3)
+        # 右侧按钮列：刷新 / 应用地址 / 自动检测，统一排成一列
+        side_btns = ttk.Frame(frm)
+        side_btns.grid(row=5, column=3, rowspan=3, sticky="n", padx=8, pady=3)
+        ttk.Button(side_btns, text="刷新网卡",
+                   command=lambda: self.refresh_interfaces(auto_repair=True)
+                   ).pack(fill="x", pady=(0, 6))
+        ttk.Button(side_btns, text="应用地址",
+                   command=self.apply_address).pack(fill="x", pady=(0, 6))
+        ttk.Button(side_btns, text="自动检测",
+                   command=self.auto_detect_adapters).pack(fill="x")
 
         ttk.Label(frm, text="连接状态:").grid(row=7, column=0, sticky="e", padx=8, pady=(3, 7))
         ttk.Label(frm, textvariable=self.wifi_link_state, anchor="w").grid(
@@ -821,13 +822,6 @@ class App:
             detail_btns, text="复制", width=6, command=self.copy_details)
         self.btn_copy_detail.pack(side="left", padx=(6, 0))
 
-        # 只读字段（DHCP 自动获取时）用灰底区分，让人一眼看出不能编辑
-        style = ttk.Style(self.root)
-        style.configure("Locked.TEntry", fieldbackground="#ececec", foreground="#6b6b6b")
-        style.map("Locked.TEntry",
-                  fieldbackground=[("readonly", "#ececec")],
-                  foreground=[("readonly", "#6b6b6b")])
-
         self.detail_frame = ttk.Frame(frm)
         self.detail_frame.grid(row=9, column=0, columnspan=4, sticky="we",
                                padx=8, pady=(0, 8))
@@ -837,7 +831,7 @@ class App:
         for col, (key, title) in enumerate((("wifi", "外网网卡"), ("intra", "内网网卡"))):
             box = ttk.LabelFrame(self.detail_frame, text=title)
             box.grid(row=0, column=col, sticky="nsew", padx=(0, 8))
-            self.detail_frame.columnconfigure(col, weight=1)
+            self.detail_frame.columnconfigure(col, weight=1, uniform="detailcol")
             box.columnconfigure(1, weight=1)
             vars_map = {}
             for row, name in enumerate(detail_rows):
@@ -921,6 +915,17 @@ class App:
         else:
             self.detail_frame.grid_remove()
             self.btn_detail.configure(text="展开详情 ▾")
+        self._fit_window_height()
+
+    def _fit_window_height(self):
+        """按当前内容需要的高度调整窗口，避免展开详情后底部按钮被挤出屏幕。"""
+        self.root.update_idletasks()
+        need = self.root.winfo_reqheight() + 10
+        limit = max(600, self.root.winfo_screenheight() - 90)
+        target = min(need, limit)
+        width = max(self.root.winfo_width(), 900)
+        if abs(self.root.winfo_height() - target) > 2:
+            self.root.geometry(f"{width}x{target}")
 
     def copy_details(self):
         """把两块网卡的详情整理成文本放进剪贴板。"""
@@ -1124,6 +1129,16 @@ class App:
         except ValueError:
             return ""
 
+    @staticmethod
+    def _net_entry(parent, var):
+        """颜色完全可控的输入框：只读时才有真实灰底（ttk 主题不让改底色）。"""
+        return tk.Entry(
+            parent, textvariable=var, width=26, relief="flat", bd=0,
+            highlightthickness=1, highlightbackground="#d9d9d9",
+            highlightcolor="#3b82f6", bg="#ffffff", fg="#1c1c1c",
+            readonlybackground="#ededed", insertbackground="#1c1c1c",
+            font=("Consolas", 10))
+
     def _update_ip_source(self):
         """检测每块网卡的 IP 来源,高亮对应按钮并锁定/解锁 IP/网关/DNS 框。"""
         groups = (
@@ -1140,13 +1155,14 @@ class App:
             entries = (ip_entry, mask_entry, gw_entry, dns_entry)
             if dhcp is True:
                 self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=True)
-                # 只读字段用灰底样式，视觉上明确“这里不能改”
+                # 只读：灰底 + 灰字，一眼看出不能改（仍可选中复制）
                 for entry in entries:
-                    entry.configure(state="readonly", style="Locked.TEntry")
+                    entry.configure(state="readonly", fg="#6b6b6b",
+                                    readonlybackground="#ededed")
             else:
                 self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=False)
                 for entry in entries:
-                    entry.configure(state="normal", style="TEntry")
+                    entry.configure(state="normal", fg="#1c1c1c", bg="#ffffff")
 
     @staticmethod
     def _highlight_mode(btn_dhcp, btn_manual, dhcp_is_on):
@@ -1157,6 +1173,14 @@ class App:
         else:
             btn_dhcp.config(text="DHCP")
             btn_manual.config(text="手动 ✓")
+
+    @staticmethod
+    def _is_already_dhcp(out, err):
+        """netsh 报“已在此接口上启用 DHCP”其实是无事可做，不算失败。"""
+        text = (str(out) + str(err)).casefold()
+        return any(hint in text for hint in (
+            "已在此接口上启用 dhcp", "dhcp 已经启用", "dhcp 已启用",
+            "already enabled", "dhcp is already enabled"))
 
     def _set_ip_mode(self, which, use_dhcp):
         """切换某块网卡的 IP 来源:use_dhcp=True 切 DHCP,False 切手动静态。"""
@@ -1172,13 +1196,16 @@ class App:
             # 切到 DHCP:IP/网关/DNS 全部自动获取
             code, out, err = run(["netsh", "interface", "ip", "set", "address",
                                   "name=" + name, "dhcp"])
-            if code != 0:
+            if code != 0 and not self._is_already_dhcp(out, err):
                 self.log_msg(f"✗ {name} 切换到 DHCP 失败: {err or out}")
                 return
             # DNS 也切 DHCP
             run(["netsh", "interface", "ipv4", "set", "dnsservers",
                  "name=" + name, "source=dhcp"])
-            self.log_msg(f"✓ {name} 已切换到 DHCP 自动获取(IP/网关/DNS 全自动)")
+            if code == 0:
+                self.log_msg(f"✓ {name} 已切换到 DHCP 自动获取(IP/网关/DNS 全自动)")
+            else:
+                self.log_msg(f"  {name} 原本就是 DHCP 自动获取，无需切换")
         else:
             # 切到手动:需要 IP、掩码和网关
             ip_val = (self.wifi_ip.get() if which == "wifi" else self.intra_ip.get()).strip()
@@ -1254,12 +1281,13 @@ class App:
             ("内网", intra_name, self.intra_ip.get(),
              self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
         ]
+        skipped = []
         for label, name, ip_val, mask_raw, gw_val, dns_val, mask_var in configs:
             if not name:
                 continue
-            # DHCP 网卡:IP/网关/DNS 全自动,跳过手动设置
+            # DHCP 网卡:IP/网关/DNS 全自动,跳过手动设置（最后合并成一行提示）
             if get_dhcp_enabled(name) is True:
-                self.log_msg(f"  {label}[{name}] DHCP 自动获取,跳过手动设置")
+                skipped.append(f"{label}[{name}]")
                 continue
 
             ip_val = ip_val.strip()
@@ -1320,6 +1348,8 @@ class App:
                     else:
                         self.log_msg(f"  ✗ {name} 设 DNS {ip} 失败: {err or out}")
 
+        if skipped:
+            self.log_msg("  " + "、".join(skipped) + " 都是 DHCP 自动获取，跳过手动设置")
         self.save()
 
     def auto_detect_networks(self):
