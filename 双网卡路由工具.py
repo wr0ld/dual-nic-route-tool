@@ -28,6 +28,14 @@ except ImportError:
 
 CFG_FILE = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "route_config.json")
 
+# 首次运行时默认填入的私网网段（RFC 1918 三段）
+DEFAULT_NETWORKS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+# 虚拟网卡（VPN、虚拟机、投屏等）的描述关键字，自动挑内网网卡时要排除
+VIRTUAL_HINTS = ("virtual", "vmware", "virtualbox", "vbox", "tap-", "tap ", "vpn",
+                 "openvpn", "wireguard", "tunnel", "hyper-v", "vmnet", "loopback",
+                 "bluetooth", "wi-fi direct", "wan miniport", "pseudo")
+
 
 # ---------------------------------------------------------------- 底层命令
 def run(cmd):
@@ -125,7 +133,7 @@ def run_powershell(script):
 
 
 def get_adapters():
-    """枚举全部网卡（含已禁用、设备异常的），返回 [{name, status, if_index, desc, instance_id}]。
+    """枚举全部网卡（含已禁用、设备异常的），返回 [{name, status, if_index, desc, media, instance_id}]。
 
     netsh 只能看到"IPv4 层可见"的网卡，被禁用的物理网卡根本不在其中，
     所以这里用 Get-NetAdapter 枚举，再用 Get-PnpDevice 取设备错误码。
@@ -139,6 +147,7 @@ def get_adapters():
         "$prob=[int]$pnp[$id].Problem; $pstat=[string]$pnp[$id].Status }; "
         "[pscustomobject]@{name=[string]$_.Name; if_index=[int]$_.ifIndex; "
         "raw=[string]$_.Status; desc=[string]$_.InterfaceDescription; "
+        "media=[string]$_.MediaType; "
         "mac=[string]$_.MacAddress; speed=[string]$_.LinkSpeed; "
         "instance_id=$id; pnp_status=$pstat; problem=$prob} }); "
         "ConvertTo-Json -InputObject $rows -Compress"
@@ -160,6 +169,7 @@ def get_adapters():
                 "name": name,
                 "if_index": int(item.get("if_index") or 0),
                 "desc": str(item.get("desc", "")),
+                "media": str(item.get("media") or ""),
                 "mac": str(item.get("mac") or ""),
                 "speed": str(item.get("speed") or ""),
                 "instance_id": str(item.get("instance_id") or ""),
@@ -170,7 +180,8 @@ def get_adapters():
         adapters.sort(key=lambda a: (0 if a["status"] == "已连接" else 1, a["name"].casefold()))
         return adapters
     # PowerShell 不可用时退回 netsh：只能看到已启用且 IPv4 可达的网卡
-    return [{"name": n, "if_index": get_if_index(n) or 0, "desc": "", "mac": "", "speed": "",
+    return [{"name": n, "if_index": get_if_index(n) or 0, "desc": "", "media": "",
+             "mac": "", "speed": "",
              "instance_id": "", "status": get_adapter_state(n)}
             for n in get_adapter_names()]
 
@@ -193,6 +204,50 @@ def _adapter_status(item):
     if pnp_status == "error":
         return "设备异常"
     return "未知"
+
+
+def is_virtual_adapter(adapter):
+    """按描述判断是不是虚拟网卡（VPN、虚拟机、投屏适配器等）。"""
+    desc = (adapter.get("desc") or "").lower()
+    return any(hint in desc for hint in VIRTUAL_HINTS)
+
+
+def detect_adapters():
+    """猜测外网/内网网卡与内网网关，供「自动检测」使用。
+
+    外网：用 Find-NetRoute 问系统“去外网走哪块网卡”。
+    内网：另一块已连接的物理以太网卡，排除无线与虚拟网卡，
+          优先选拿到真实 IP（不是 169.254）的那块。
+    """
+    adapters = get_adapters()
+    by_name = {a["name"].casefold(): a for a in adapters}
+
+    wifi = ""
+    best = find_best_route("223.5.5.5")
+    if best:
+        alias = str(best.get("interface", "")).strip()
+        if alias.casefold() in by_name:
+            wifi = by_name[alias.casefold()]["name"]
+
+    intra = ""
+    intra_gw = ""
+    best_score = None
+    for adapter in adapters:
+        if adapter["status"] != "已连接" or adapter["name"] == wifi:
+            continue
+        if adapter.get("media") == "Native 802.11":  # 无线网卡不当内网
+            continue
+        if is_virtual_adapter(adapter):
+            continue
+        info = get_if_info(adapter["name"])
+        ip = info.get("ip", "")
+        score = (0 if ip and not ip.startswith("169.254.") else 1,
+                 0 if adapter.get("media") == "802.3" else 1)
+        if best_score is None or score < best_score:
+            best_score = score
+            intra = adapter["name"]
+            intra_gw = info.get("gw", "")
+    return wifi, intra, intra_gw
 
 
 def _ps_quote(text):
@@ -737,6 +792,8 @@ class App:
         btn_refresh.grid(row=5, column=3, padx=8, pady=3)
         btn_apply_addr = ttk.Button(frm, text="应用地址", command=self.apply_address)
         btn_apply_addr.grid(row=6, column=3, padx=8, pady=3)
+        btn_auto = ttk.Button(frm, text="自动检测", command=self.auto_detect_adapters)
+        btn_auto.grid(row=7, column=3, padx=8, pady=3)
 
         ttk.Label(frm, text="连接状态:").grid(row=7, column=0, sticky="e", padx=8, pady=(3, 7))
         ttk.Label(frm, textvariable=self.wifi_link_state, anchor="w").grid(
@@ -1146,6 +1203,33 @@ class App:
         # 刷新界面状态
         self.refresh_interfaces()
 
+    def auto_detect_adapters(self, first_run=False):
+        """自动挑选外网/内网网卡与内网网关；网段为空时补默认私网段。"""
+        wifi, intra, intra_gw = detect_adapters()
+        notes = []
+        if wifi and self._adapter_name(self.wifi_name) != wifi:
+            self.wifi_name.set(self._display_for(wifi))
+            notes.append(f"外网={wifi}")
+        if intra and self._adapter_name(self.intra_name) != intra:
+            self.intra_name.set(self._display_for(intra))
+            notes.append(f"内网={intra}")
+        if intra_gw and self.intra_gw.get().strip() != intra_gw:
+            self.intra_gw.set(intra_gw)
+            notes.append(f"内网网关={intra_gw}")
+        elif intra and not self.intra_gw.get().strip():
+            notes.append("内网网关未识别，请手动填写")
+        if not intra:
+            notes.append("未找到内网网卡（插好网线后点「自动检测」）")
+        if not self.get_networks():
+            self.net_txt.insert("1.0", "\n".join(DEFAULT_NETWORKS))
+            notes.append("内网网段=默认私网段")
+        self.refresh_interfaces()
+        if notes:
+            prefix = "首次运行已自动填写" if first_run else "自动检测"
+            self.log_msg(f"{prefix}：" + "，".join(notes))
+        else:
+            self.log_msg("自动检测：没有可自动填写的内容，请手动选择网卡。")
+
     def apply_address(self):
         """应用 IP / 网关 / DNS 设置。由「应用 IP/网关/DNS」按钮调用。
 
@@ -1274,7 +1358,7 @@ class App:
 
     def fill_three_big_networks(self):
         """快速追加 RFC 1918 三个私网大段(与已有内容合并,只去重,统一排序)。"""
-        three = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+        three = DEFAULT_NETWORKS
         existing = self.get_networks()
         merged = []
         seen = set()
@@ -1669,6 +1753,10 @@ class App:
     def restore_cfg(self):
         cfg = load_cfg()
         if not cfg:
+            # 首次运行（别人第一次打开）：先填默认私网网段，再自动挑网卡
+            self.net_txt.insert("1.0", "\n".join(DEFAULT_NETWORKS))
+            self.update_net_info()
+            self.auto_detect_adapters(first_run=True)
             return
         self.wifi_name.set(cfg.get("wifi_name", ""))
         self.intra_name.set(cfg.get("intra_name", ""))
