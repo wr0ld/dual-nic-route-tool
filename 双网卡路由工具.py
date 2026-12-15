@@ -559,8 +559,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("1200x820")
-        root.minsize(1120, 680)
+        root.geometry("1200x900")
+        root.minsize(1120, 700)
 
         self.wifi_name = tk.StringVar()
         self.intra_name = tk.StringVar()
@@ -751,17 +751,33 @@ class App:
                    command=lambda: self.enable_selected_adapter("intra")).grid(
             row=8, column=2, sticky="w", padx=8, pady=(0, 7))
 
-        # 网卡详情：默认收起，点按钮展开（并入本区块底部）
+        # 网卡详情：默认收起，点按钮展开（并入本区块底部，左右两栏对齐）
         self.detail_visible = False
         self.btn_detail = ttk.Button(
             frm, text="展开网卡详情 ▾", width=18, command=self.toggle_details)
         self.btn_detail.grid(row=8, column=3, sticky="w", padx=8, pady=(0, 7))
-        self.detail_txt = tk.Text(
-            frm, height=9, font=("Consolas", 9), wrap="none", state="disabled",
-            relief="flat", background="#ffffff", foreground="#1c1c1c",
-            highlightthickness=1, highlightbackground="#d9d9d9")
-        self.detail_txt.grid(row=9, column=0, columnspan=4, sticky="we", padx=8, pady=(0, 8))
-        self.detail_txt.grid_remove()
+
+        self.detail_frame = ttk.Frame(frm)
+        self.detail_frame.grid(row=9, column=0, columnspan=4, sticky="we",
+                               padx=8, pady=(0, 8))
+        self.detail_vars = {}
+        detail_rows = ["连接名", "状态", "型号", "MAC 地址", "接口索引", "链路速度",
+                       "IPv4 地址", "网关", "DNS"]
+        for col, (key, title) in enumerate((("wifi", "外网网卡"), ("intra", "内网网卡"))):
+            box = ttk.LabelFrame(self.detail_frame, text=title)
+            box.grid(row=0, column=col, sticky="nsew", padx=(0, 8))
+            self.detail_frame.columnconfigure(col, weight=1)
+            box.columnconfigure(1, weight=1)
+            vars_map = {}
+            for row, name in enumerate(detail_rows):
+                ttk.Label(box, text=name + ":", width=10, anchor="e").grid(
+                    row=row, column=0, sticky="e", padx=(8, 6), pady=2)
+                var = tk.StringVar(value="—")
+                ttk.Label(box, textvariable=var, anchor="w").grid(
+                    row=row, column=1, sticky="w", padx=(0, 10), pady=2)
+                vars_map[name] = var
+            self.detail_vars[key] = vars_map
+        self.detail_frame.grid_remove()
 
         # 内网网段区
         frm2 = ttk.LabelFrame(
@@ -829,11 +845,17 @@ class App:
         """展开/收起网卡详情区。"""
         self.detail_visible = not self.detail_visible
         if self.detail_visible:
-            self.detail_txt.grid()
+            self.detail_frame.grid()
             self.btn_detail.configure(text="收起网卡详情 ▴")
         else:
-            self.detail_txt.grid_remove()
+            self.detail_frame.grid_remove()
             self.btn_detail.configure(text="展开网卡详情 ▾")
+
+    def _log_append(self, text):
+        self.log.configure(state="normal")
+        self.log.insert("end", text)
+        self.log.see("end")
+        self.log.configure(state="disabled")
 
     def log_msg(self, msg):
         """向右侧日志追加内容，首行自动加时间戳。"""
@@ -842,14 +864,14 @@ class App:
         line = f"[{stamp}] {first}"
         if sep:
             line += "\n" + rest
-        self.log.configure(state="normal")
-        self.log.insert("end", line + "\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
+        self._log_append(line + "\n")
 
     def log_rule(self, title):
-        """输出一条带标题的分隔行。"""
-        self.log_msg(f"── {title} ──")
+        """输出一条填满横线的分隔行，把每次操作隔开。"""
+        head = f"── {title} "
+        fill = max(4, 30 - self._disp_width(head))
+        self._log_append("\n")
+        self.log_msg(head + "─" * fill)
 
     def load_adapters(self):
         """枚举网卡（含已禁用/设备异常），并记录「显示名 → 真实网卡名」映射。"""
@@ -979,31 +1001,30 @@ class App:
                 self.log_msg("      请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
 
     def _render_adapter_details(self):
-        """在详情区显示两块已选网卡的信息：连接名、型号、MAC、IP 等。"""
-        blocks = []
-        for label, var in (("外网网卡", self.wifi_name), ("内网网卡", self.intra_name)):
+        """把两块已选网卡的信息填进详情网格（左右两栏，标签与值各自对齐）。"""
+        for key, var in (("wifi", self.wifi_name), ("intra", self.intra_name)):
+            fields = self.detail_vars[key]
             name = self._adapter_name(var)
             if not name:
-                blocks.append(f"{label}：未选择")
+                for field in fields.values():
+                    field.set("—")
                 continue
             adapter = self.adapter_info.get(name, {})
             view = self.adapter_view.get(name, {})
             ip = view.get("ip", "")
             prefix = self._mask_to_prefix(view.get("mask", ""))
-            ip_text = (ip + prefix) if ip else "（无）"
+            ip_text = (ip + prefix) if ip else "—"
             if ip.startswith("169.254."):
-                ip_text += "  ← 自动私有地址，未拿到 DHCP"
-            blocks.append("\n".join([
-                f"{label}  {name}  「{adapter.get('status', '未知')}」  {adapter.get('speed') or '—'}",
-                f"  型号: {adapter.get('desc') or '（未知）'}",
-                f"  MAC: {adapter.get('mac') or '（未读取到）'}    接口索引: {adapter.get('if_index', '—')}",
-                f"  IPv4: {ip_text}    网关: {view.get('gw') or '（无）'}    DNS: {view.get('dns') or '（无）'}",
-            ]))
-        text = "\n\n".join(blocks).rstrip()
-        self.detail_txt.configure(state="normal")
-        self.detail_txt.delete("1.0", "end")
-        self.detail_txt.insert("1.0", text)
-        self.detail_txt.configure(state="disabled")
+                ip_text += "（未拿到 DHCP）"
+            fields["连接名"].set(name)
+            fields["状态"].set(adapter.get("status", "未知"))
+            fields["型号"].set(adapter.get("desc") or "—")
+            fields["MAC 地址"].set(adapter.get("mac") or "—")
+            fields["接口索引"].set(str(adapter.get("if_index", "—")))
+            fields["链路速度"].set(adapter.get("speed") or "—")
+            fields["IPv4 地址"].set(ip_text)
+            fields["网关"].set(view.get("gw") or "—")
+            fields["DNS"].set(view.get("dns") or "—")
 
     @staticmethod
     def _mask_to_prefix(mask):
