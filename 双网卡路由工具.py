@@ -18,7 +18,6 @@ import os
 import subprocess
 import sys
 import tkinter as tk
-from datetime import datetime
 from tkinter import messagebox, ttk
 
 try:
@@ -559,8 +558,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("1220x900")
-        root.minsize(1140, 700)
+        root.geometry("1320x900")
+        root.minsize(1120, 700)
 
         self.wifi_name = tk.StringVar()
         self.intra_name = tk.StringVar()
@@ -592,6 +591,8 @@ class App:
         self.adapter_view = {}
         # 本次运行已经自动修复过的网卡，避免反复重启造成循环
         self._auto_repaired = set()
+        # 已经提示过“没拿到 DHCP”的网卡，避免每次刷新都重复刷屏
+        self._apipa_warned = set()
 
         self.build_ui()
         self.load_adapters()
@@ -844,7 +845,7 @@ class App:
         log_body = ttk.Frame(log_frame)
         log_body.pack(fill="both", expand=True, padx=6, pady=6)
         self.log = tk.Text(
-            log_body, height=20, width=40, state="disabled", wrap="word",
+            log_body, height=20, width=50, state="disabled", wrap="word",
             relief="flat", background="#ffffff", foreground="#1c1c1c",
             highlightthickness=1, highlightbackground="#d9d9d9")
         self.log.pack(side="left", fill="both", expand=True)
@@ -882,20 +883,12 @@ class App:
         self.log.configure(state="disabled")
 
     def log_msg(self, msg):
-        """向右侧日志追加内容，首行自动加时间戳。"""
-        stamp = datetime.now().strftime("%H:%M:%S")
-        first, sep, rest = msg.partition("\n")
-        line = f"[{stamp}] {first}"
-        if sep:
-            line += "\n" + rest
-        self._log_append(line + "\n")
+        """向右侧日志追加一行内容。"""
+        self._log_append(msg + "\n")
 
     def log_rule(self, title):
-        """输出一条填满横线的分隔行，把每次操作隔开。"""
-        head = f"── {title} "
-        fill = max(4, 30 - self._disp_width(head))
-        self._log_append("\n")
-        self.log_msg(head + "─" * fill)
+        """先空一行，再用横线加标题切分本次操作。"""
+        self._log_append("\n" + "─" * 30 + "\n" + title + "\n")
 
     def load_adapters(self):
         """枚举网卡（含已禁用/设备异常），并记录「显示名 → 真实网卡名」映射。"""
@@ -981,8 +974,12 @@ class App:
                 "dns": current_dns,
             }
             if info.get("ip", "").startswith("169.254."):
-                self.log_msg(f"  ! {name} 只有 169.254 开头的临时地址，说明没从内网拿到 DHCP。")
-                self.log_msg("    请检查网线/交换机，或改「手动」填写内网 IP 与子网掩码。")
+                if name not in self._apipa_warned:
+                    self._apipa_warned.add(name)
+                    self.log_msg(f"  ! {name} 只有 169.254 临时地址")
+                    self.log_msg("    未拿到 DHCP，检查网线或改手动")
+            else:
+                self._apipa_warned.discard(name)
         self._update_ip_source()
         self._render_adapter_details()
         self.log_msg("网卡信息已刷新。")
