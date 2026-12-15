@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import tkinter as tk
+from datetime import datetime
 from tkinter import messagebox, ttk
 
 try:
@@ -558,8 +559,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("860x900")
-        root.minsize(820, 760)
+        root.geometry("1200x820")
+        root.minsize(1120, 680)
 
         self.wifi_name = tk.StringVar()
         self.intra_name = tk.StringVar()
@@ -648,15 +649,23 @@ class App:
     def build_ui(self):
         pad = {"padx": 10, "pady": 5}
 
+        # 左右分栏：左侧配置区，右侧常驻日志
+        container = ttk.Frame(self.root)
+        container.pack(fill="both", expand=True)
+        left = ttk.Frame(container)
+        left.pack(side="left", fill="both", expand=True)
+        right = ttk.Frame(container)
+        right.pack(side="right", fill="both", padx=(0, 10), pady=10)
+
         tip = ttk.Label(
-            self.root,
+            left,
             text="内网走网线 · 外网走 WiFi  ·  所有字段均可手动修改（需管理员运行）",
             foreground="#5f5f5f", anchor="w",
         )
         tip.pack(fill="x", padx=12, pady=(10, 2))
 
         # 网卡 + IP/网关 表格
-        frm = ttk.LabelFrame(self.root, text="网卡与地址配置")
+        frm = ttk.LabelFrame(left, text="网卡与地址配置")
         frm.pack(fill="x", **pad)
 
         headers = ["外网网卡 (WiFi)", "内网网卡 (网线)"]
@@ -742,18 +751,21 @@ class App:
                    command=lambda: self.enable_selected_adapter("intra")).grid(
             row=8, column=2, sticky="w", padx=8, pady=(0, 7))
 
-        # 网卡详情（选中后自动显示）
-        frm_detail = ttk.LabelFrame(self.root, text="网卡详情（随所选网卡自动更新）")
-        frm_detail.pack(fill="x", **pad)
+        # 网卡详情：默认收起，点按钮展开（并入本区块底部）
+        self.detail_visible = False
+        self.btn_detail = ttk.Button(
+            frm, text="展开网卡详情 ▾", width=18, command=self.toggle_details)
+        self.btn_detail.grid(row=8, column=3, sticky="w", padx=8, pady=(0, 7))
         self.detail_txt = tk.Text(
-            frm_detail, height=9, font=("Consolas", 9), wrap="none", state="disabled",
+            frm, height=9, font=("Consolas", 9), wrap="none", state="disabled",
             relief="flat", background="#ffffff", foreground="#1c1c1c",
             highlightthickness=1, highlightbackground="#d9d9d9")
-        self.detail_txt.pack(fill="x", padx=8, pady=6)
+        self.detail_txt.grid(row=9, column=0, columnspan=4, sticky="we", padx=8, pady=(0, 8))
+        self.detail_txt.grid_remove()
 
         # 内网网段区
         frm2 = ttk.LabelFrame(
-            self.root,
+            left,
             text="内网网段（CIDR，一行一个。这些网段强制走网线。支持 /8 /16 /24 任意掩码）",
         )
         frm2.pack(fill="both", expand=True, **pad)
@@ -782,7 +794,7 @@ class App:
         self.net_txt.bind("<KeyRelease>", lambda e: self.update_net_info())
 
         # 状态 + 按钮
-        frm3 = ttk.Frame(self.root)
+        frm3 = ttk.Frame(left)
         frm3.pack(fill="x", **pad)
 
         ttk.Label(frm3, text="状态:").pack(side="left")
@@ -798,19 +810,46 @@ class App:
         btn_route = ttk.Button(frm3, text="常用命令查看", command=self.show_route_table)
         btn_route.pack(side="right", padx=4)
 
-        # 日志
+        # 日志：固定在右栏，占满高度
+        log_frame = ttk.LabelFrame(right, text="运行日志")
+        log_frame.pack(fill="both", expand=True)
+        log_body = ttk.Frame(log_frame)
+        log_body.pack(fill="both", expand=True, padx=6, pady=6)
         self.log = tk.Text(
-            self.root, height=5, width=40, state="disabled",
+            log_body, height=20, width=40, state="disabled", wrap="word",
             relief="flat", background="#ffffff", foreground="#1c1c1c",
             highlightthickness=1, highlightbackground="#d9d9d9")
-        self.log.pack(fill="both", padx=12, pady=(0, 10))
+        self.log.pack(side="left", fill="both", expand=True)
+        log_sb = ttk.Scrollbar(log_body, orient="vertical", command=self.log.yview)
+        log_sb.pack(side="right", fill="y")
+        self.log.configure(yscrollcommand=log_sb.set)
 
     # ---------- 逻辑 ----------
+    def toggle_details(self):
+        """展开/收起网卡详情区。"""
+        self.detail_visible = not self.detail_visible
+        if self.detail_visible:
+            self.detail_txt.grid()
+            self.btn_detail.configure(text="收起网卡详情 ▴")
+        else:
+            self.detail_txt.grid_remove()
+            self.btn_detail.configure(text="展开网卡详情 ▾")
+
     def log_msg(self, msg):
+        """向右侧日志追加内容，首行自动加时间戳。"""
+        stamp = datetime.now().strftime("%H:%M:%S")
+        first, sep, rest = msg.partition("\n")
+        line = f"[{stamp}] {first}"
+        if sep:
+            line += "\n" + rest
         self.log.configure(state="normal")
-        self.log.insert("end", msg + "\n")
+        self.log.insert("end", line + "\n")
         self.log.see("end")
         self.log.configure(state="disabled")
+
+    def log_rule(self, title):
+        """输出一条带标题的分隔行。"""
+        self.log_msg(f"── {title} ──")
 
     def load_adapters(self):
         """枚举网卡（含已禁用/设备异常），并记录「显示名 → 真实网卡名」映射。"""
@@ -900,7 +939,7 @@ class App:
                 self.log_msg("    请检查网线/交换机，或改「手动」填写内网 IP 与子网掩码。")
         self._update_ip_source()
         self._render_adapter_details()
-        self.log_msg("已刷新网卡地址；多个 DNS 会用逗号同时显示。")
+        self.log_msg("网卡信息已刷新。")
         if auto_repair:
             self._auto_repair_adapters()
 
@@ -1073,8 +1112,7 @@ class App:
         if wifi_name and intra_name and wifi_name.casefold() == intra_name.casefold():
             messagebox.showerror("网卡选择错误", "外网网卡和内网网卡不能是同一块网卡。")
             return
-        self.log_msg("=" * 40)
-        self.log_msg("应用 IP / 网关 / DNS 设置...")
+        self.log_rule("应用 IP / 网关 / DNS 设置")
 
         configs = [
             ("WiFi", wifi_name, self.wifi_ip.get(),
@@ -1256,7 +1294,7 @@ class App:
             return
         adapter = self.adapter_info.get(name, {})
         status = adapter.get("status", "未知")
-        self.log_msg("=" * 40)
+        self.log_rule("网卡启用 / 重启")
         if status == "已连接":
             self.log_msg(f"  - {name} 已经是「已连接」，无需启用。")
             return
@@ -1312,8 +1350,7 @@ class App:
             messagebox.showerror("接口错误", "无法取得所选网卡的接口索引，请刷新网卡后重试。")
             return
 
-        self.log_msg("=" * 40)
-        self.log_msg(f"开启分流 —— WiFi[{wifi}] idx={wifi_idx}  内网[{intra}] idx={intra_idx}")
+        self.log_rule(f"开启分流 —— WiFi[{wifi}] idx={wifi_idx}  内网[{intra}] idx={intra_idx}")
 
         # 1) 保存原始跃点设置，再让 WiFi 默认路由优先。
         self.wifi_metric_state = get_interface_metric_state(wifi_idx)
@@ -1372,8 +1409,7 @@ class App:
         if not is_admin():
             messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
             return
-        self.log_msg("=" * 40)
-        self.log_msg("关闭分流 —— 删除本次开启时添加的内网路由")
+        self.log_rule("关闭分流 —— 删除本次开启时添加的内网路由")
 
         deleted = 0
         failed = []
@@ -1415,8 +1451,7 @@ class App:
 
     def test_connection(self):
         """显示系统选路，并使用对应源 IP ping 内网网关和外网 DNS。"""
-        self.log_msg("=" * 40)
-        self.log_msg("测试连接...")
+        self.log_rule("测试连接")
 
         intra_gw = self.intra_gw.get()
         tests = [
