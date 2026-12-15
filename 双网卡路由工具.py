@@ -301,23 +301,6 @@ def get_dhcp_enabled(name):
     return None
 
 
-def get_dns_dhcp(name):
-    """判断指定网卡的 DNS 是否由 DHCP 自动获取。返回 True/False/None(未知)。"""
-    code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
-    if code != 0:
-        return None
-    for line in out.splitlines():
-        s = line.strip()
-        if "dns" not in s.lower():
-            continue
-        # 通过 DHCP 配置的 DNS / 静态配置的 DNS
-        if "dhcp" in s.lower():
-            return True
-        if "静态" in s or "static" in s.lower():
-            return False
-    return None
-
-
 # ---------------------------------------------------------------- CIDR 处理
 def cidr_to_mask(cidr):
     """把 '10.0.0.0/8' 转为 ('10.0.0.0', '255.0.0.0')。失败返回 None。"""
@@ -449,28 +432,6 @@ def get_intra_routes(intra_gw):
     return result
 
 
-def get_ipv4_route_table_text():
-    """返回 'route print' 中 IPv4 活动路由表的原始文本(供界面展示)。"""
-    code, out, _ = run(["route", "print"])
-    if code != 0:
-        return "无法读取路由表"
-    lines = out.splitlines()
-    start = None
-    for i, line in enumerate(lines):
-        if "IPv4" in line and ("路由表" in line or "Route Table" in line):
-            start = i
-            break
-    if start is None:
-        return "未找到 IPv4 路由表"
-    # 从表头之后取,遇到 IPv6 或结束停止
-    result = []
-    for line in lines[start:]:
-        if ("IPv6" in line and "路由" in line) or ("IPv6" in line and "Route" in line):
-            break
-        result.append(line)
-    return "\n".join(result)
-
-
 # ---------------------------------------------------------------- 配置读写
 def load_cfg():
     if os.path.exists(CFG_FILE):
@@ -514,23 +475,48 @@ class App:
         # 记录本工具管理的路由(开启时写入),用于关闭时准确删除
         self.managed_routes = []
         self.wifi_metric_state = None
+        self._save_job = None
 
         self.build_ui()
         self.load_adapters()
         self.restore_cfg()
         self.refresh_interfaces()
         self._bind_auto_save()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _bind_auto_save(self):
-        """给所有输入变量绑定 trace,任一变化即实时保存配置。"""
+        """给所有输入变量绑定 trace,连续输入会合并成一次写盘。"""
         for var in (self.wifi_name, self.intra_name, self.wifi_gw,
                     self.intra_gw, self.wifi_ip, self.intra_ip,
                     self.wifi_mask, self.intra_mask,
                     self.wifi_dns, self.intra_dns):
-            var.trace_add("write", lambda *a: self.save())
+            var.trace_add("write", lambda *a: self._schedule_save())
         # 网卡切换时刷新 IP 来源状态
         self.wifi_combo.bind("<<ComboboxSelected>>", lambda e: self._on_adapter_selected("wifi"))
         self.intra_combo.bind("<<ComboboxSelected>>", lambda e: self._on_adapter_selected("intra"))
+
+    def _schedule_save(self, delay_ms=400):
+        """延迟合并写盘:连续输入只在停顿后落盘一次。"""
+        if self._save_job is not None:
+            try:
+                self.root.after_cancel(self._save_job)
+            except tk.TclError:
+                pass
+        self._save_job = self.root.after(delay_ms, self._flush_save)
+
+    def _flush_save(self):
+        self._save_job = None
+        self.save()
+
+    def _on_close(self):
+        """关窗前把还没落盘的输入立即写入配置。"""
+        if self._save_job is not None:
+            try:
+                self.root.after_cancel(self._save_job)
+            except tk.TclError:
+                pass
+            self._flush_save()
+        self.root.destroy()
 
     def _on_adapter_selected(self, which):
         """网卡切换后:重新填充该网卡地址并刷新 IP 来源标签。"""
@@ -941,26 +927,6 @@ class App:
         self.log_msg("已追加三个内网大段(仅去重+排序):\n  " + "\n  ".join(merged))
         self.save()
 
-    @staticmethod
-    def _collapse_networks(nets):
-        """对 CIDR 列表去重,并移除被更大网段完全包含的子集。"""
-        unique = []
-        for n in nets:
-            try:
-                net = ipaddress.ip_network(n, strict=False)
-            except ValueError:
-                continue
-            # 去重
-            if net in unique:
-                continue
-            # 若已被某个更宽网段包含,则跳过
-            if any(existing.supernet_of(net) for existing in unique):
-                continue
-            # 移除已有的更小子集
-            unique = [x for x in unique if not net.supernet_of(x)]
-            unique.append(net)
-        return sorted([str(x) for x in unique])
-
     def get_networks(self):
         """读取网段文本框,返回规范化后的 CIDR 列表(去重、裸IP自动补/32)。"""
         raw = self.net_txt.get("1.0", "end")
@@ -1285,9 +1251,9 @@ class App:
             lines = [describe_network(n) for n in nets]
             self.net_info.insert("1.0", "\n".join(lines))
         self.net_info.configure(state="disabled")
-        self.save()
+        self._schedule_save()
 
-    def save(self, auto=True):
+    def save(self):
         """实时保存当前配置到文件(无弹窗)。"""
         cfg = {
             "wifi_name": self.wifi_name.get(),

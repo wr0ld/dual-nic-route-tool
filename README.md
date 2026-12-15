@@ -14,6 +14,8 @@ Windows 图形化双网卡路由配置工具，适用于以下场景：
 
 下载 `dual-nic-route-tool.exe` 后，建议放入单独目录并以管理员身份运行。程序会在 EXE 同目录创建 `route_config.json`。
 
+打包产物默认名为 `双网卡路由工具.exe`，上传到 Releases 时才改名为 `dual-nic-route-tool.exe`，两者是同一个程序。
+
 | <img src="https://cdn.nlark.com/yuque/0/2026/png/48488607/1786986922506-7de09596-4f43-4660-a2b2-690af6db4bce.png" width="1308" title="" crop="0,0,1,1" id="rsywb" class="ne-image"> |
 | --- |
 
@@ -238,6 +240,6 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed `
 ```latex
 双网卡路由工具.py                  Python 源码
 README.md                          使用说明
-dist\双网卡路由工具.exe            当前可执行程序
+dist\双网卡路由工具.exe            当前可执行程序（发布名 dual-nic-route-tool.exe）
 dist\route_config.json             运行配置
 ```
