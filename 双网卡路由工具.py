@@ -133,6 +133,7 @@ def get_adapters():
         "$prob=[int]$pnp[$id].Problem; $pstat=[string]$pnp[$id].Status }; "
         "[pscustomobject]@{name=[string]$_.Name; if_index=[int]$_.ifIndex; "
         "raw=[string]$_.Status; desc=[string]$_.InterfaceDescription; "
+        "mac=[string]$_.MacAddress; speed=[string]$_.LinkSpeed; "
         "instance_id=$id; pnp_status=$pstat; problem=$prob} }); "
         "ConvertTo-Json -InputObject $rows -Compress"
     )
@@ -153,6 +154,8 @@ def get_adapters():
                 "name": name,
                 "if_index": int(item.get("if_index") or 0),
                 "desc": str(item.get("desc", "")),
+                "mac": str(item.get("mac") or ""),
+                "speed": str(item.get("speed") or ""),
                 "instance_id": str(item.get("instance_id") or ""),
                 "status": _adapter_status(item),
             })
@@ -161,7 +164,7 @@ def get_adapters():
         adapters.sort(key=lambda a: (0 if a["status"] == "已连接" else 1, a["name"].casefold()))
         return adapters
     # PowerShell 不可用时退回 netsh：只能看到已启用且 IPv4 可达的网卡
-    return [{"name": n, "if_index": get_if_index(n) or 0, "desc": "",
+    return [{"name": n, "if_index": get_if_index(n) or 0, "desc": "", "mac": "", "speed": "",
              "instance_id": "", "status": get_adapter_state(n)}
             for n in get_adapter_names()]
 
@@ -550,8 +553,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("840x760")
-        root.minsize(820, 700)
+        root.geometry("840x930")
+        root.minsize(820, 800)
 
         self.wifi_name = tk.StringVar()
         self.intra_name = tk.StringVar()
@@ -573,6 +576,8 @@ class App:
         # 网卡枚举结果：真实名 -> 信息；下拉显示名 -> 真实名
         self.adapter_info = {}
         self.adapter_map = {}
+        # 详情区用的实时数据：真实名 -> {ip, mask, gw, dns}
+        self.adapter_view = {}
         # 本次运行已经自动修复过的网卡，避免反复重启造成循环
         self._auto_repaired = set()
 
@@ -726,6 +731,13 @@ class App:
                    command=lambda: self.enable_selected_adapter("intra")).grid(
             row=8, column=2, sticky="w", padx=8, pady=(0, 7))
 
+        # 网卡详情（选中后自动显示）
+        frm_detail = tk.LabelFrame(self.root, text="网卡详情（随所选网卡自动更新）")
+        frm_detail.pack(fill="x", **pad)
+        self.detail_txt = tk.Text(frm_detail, height=10, font=("Consolas", 9), wrap="none",
+                                  state="disabled", relief="flat", background="#fbfbfb")
+        self.detail_txt.pack(fill="x", padx=8, pady=6)
+
         # 内网网段区
         frm2 = tk.LabelFrame(
             self.root,
@@ -855,10 +867,17 @@ class App:
             for var, value in values:
                 if dhcp is True or not var.get():
                     var.set(value)
+            self.adapter_view[name] = {
+                "ip": info.get("ip", ""),
+                "mask": info.get("mask", ""),
+                "gw": info.get("gw", ""),
+                "dns": current_dns,
+            }
             if info.get("ip", "").startswith("169.254."):
                 self.log_msg(f"  ! {name} 只有 169.254 开头的临时地址，说明没从内网拿到 DHCP。")
                 self.log_msg("    请检查网线/交换机，或改「手动」填写内网 IP 与子网掩码。")
         self._update_ip_source()
+        self._render_adapter_details()
         self.log_msg("已刷新网卡地址；多个 DNS 会用逗号同时显示。")
         if auto_repair:
             self._auto_repair_adapters()
@@ -897,6 +916,43 @@ class App:
             else:
                 self.log_msg(f"    ✗ 自动修复失败：{err or out}")
                 self.log_msg("      请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
+
+    def _render_adapter_details(self):
+        """在详情区显示两块已选网卡的信息：连接名、型号、MAC、IP 等。"""
+        lines = []
+        for label, var in (("外网网卡", self.wifi_name), ("内网网卡", self.intra_name)):
+            name = self._adapter_name(var)
+            if not name:
+                lines.append(f"{label}：未选择")
+                lines.append("")
+                continue
+            adapter = self.adapter_info.get(name, {})
+            view = self.adapter_view.get(name, {})
+            ip = view.get("ip", "")
+            prefix = self._mask_to_prefix(view.get("mask", ""))
+            ip_text = (ip + prefix) if ip else "（无）"
+            if ip.startswith("169.254."):
+                ip_text += "  ← 自动私有地址，未拿到 DHCP"
+            lines.append(f"{label}  {name}  「{adapter.get('status', '未知')}」  {adapter.get('speed') or '—'}")
+            lines.append(f"  型号: {adapter.get('desc') or '（未知）'}")
+            lines.append(f"  MAC: {adapter.get('mac') or '（未读取到）'}    接口索引: {adapter.get('if_index', '—')}")
+            lines.append(f"  IPv4: {ip_text}    网关: {view.get('gw') or '（无）'}    DNS: {view.get('dns') or '（无）'}")
+            lines.append("")
+        text = "\n".join(lines).rstrip()
+        self.detail_txt.configure(state="normal")
+        self.detail_txt.delete("1.0", "end")
+        self.detail_txt.insert("1.0", text)
+        self.detail_txt.configure(state="disabled")
+
+    @staticmethod
+    def _mask_to_prefix(mask):
+        """点分掩码转 /前缀长度，失败返回空串。"""
+        if not mask:
+            return ""
+        try:
+            return "/" + str(ipaddress.IPv4Network(f"0.0.0.0/{mask}").prefixlen)
+        except ValueError:
+            return ""
 
     def _update_ip_source(self):
         """检测每块网卡的 IP 来源,高亮对应按钮并锁定/解锁 IP/网关/DNS 框。"""
