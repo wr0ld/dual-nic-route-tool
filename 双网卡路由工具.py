@@ -118,6 +118,100 @@ def run_powershell(script):
     return run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", prefix + script])
 
 
+def get_adapters():
+    """枚举全部网卡（含已禁用、设备异常的），返回 [{name, status, if_index, desc, instance_id}]。
+
+    netsh 只能看到"IPv4 层可见"的网卡，被禁用的物理网卡根本不在其中，
+    所以这里用 Get-NetAdapter 枚举，再用 Get-PnpDevice 取设备错误码。
+    """
+    script = (
+        "$pnp=@{}; Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | "
+        "ForEach-Object { if ($_.InstanceId) { $pnp[[string]$_.InstanceId] = $_ } }; "
+        "$rows=@(Get-NetAdapter -ErrorAction Stop | ForEach-Object { "
+        "$id=[string]$_.PnpDeviceID; $prob=0; $pstat=''; "
+        "if ($id -and $pnp.ContainsKey($id)) { "
+        "$prob=[int]$pnp[$id].Problem; $pstat=[string]$pnp[$id].Status }; "
+        "[pscustomobject]@{name=[string]$_.Name; if_index=[int]$_.ifIndex; "
+        "raw=[string]$_.Status; desc=[string]$_.InterfaceDescription; "
+        "instance_id=$id; pnp_status=$pstat; problem=$prob} }); "
+        "ConvertTo-Json -InputObject $rows -Compress"
+    )
+    code, out, _ = run_powershell(script)
+    adapters = []
+    if code == 0 and out:
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            data = []
+        if isinstance(data, dict):
+            data = [data]
+        for item in data:
+            name = str(item.get("name", "")).strip()
+            if not name:
+                continue
+            adapters.append({
+                "name": name,
+                "if_index": int(item.get("if_index") or 0),
+                "desc": str(item.get("desc", "")),
+                "instance_id": str(item.get("instance_id") or ""),
+                "status": _adapter_status(item),
+            })
+    if adapters:
+        # 已连接的排前面，其余按名称排序，避免禁用/虚拟网卡挤在最上面
+        adapters.sort(key=lambda a: (0 if a["status"] == "已连接" else 1, a["name"].casefold()))
+        return adapters
+    # PowerShell 不可用时退回 netsh：只能看到已启用且 IPv4 可达的网卡
+    return [{"name": n, "if_index": get_if_index(n) or 0, "desc": "",
+             "instance_id": "", "status": get_adapter_state(n)}
+            for n in get_adapter_names()]
+
+
+def _adapter_status(item):
+    """把 Get-NetAdapter 与 PnP 的状态翻译成中文提示。"""
+    raw = str(item.get("raw", "")).strip().casefold()
+    problem = int(item.get("problem") or 0)
+    pnp_status = str(item.get("pnp_status", "")).strip().casefold()
+    if raw == "up":
+        return "已连接"
+    if raw == "disconnected":
+        return "未连接"
+    if raw == "disabled":
+        return "已禁用"
+    if raw in ("not present", "notpresent"):
+        return "设备不在位"
+    if problem:
+        return f"设备异常 Code {problem}"
+    if pnp_status == "error":
+        return "设备异常"
+    return "未知"
+
+
+def _ps_quote(text):
+    """把字符串安全地放进 PowerShell 单引号里。"""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def enable_adapter(name):
+    """启用被禁用的网卡。"""
+    script = (f"Enable-NetAdapter -Name {_ps_quote(name)} -Confirm:$false "
+              "-ErrorAction Stop | Out-Null; 'ok'")
+    return run_powershell(script)
+
+
+def restart_adapter(name, instance_id=""):
+    """重启网卡设备：先试 pnputil，失败再退回「禁用 → 启用」。"""
+    if instance_id:
+        code, out, err = run(["pnputil", "/restart-device", instance_id])
+        if code == 0:
+            return code, out, err
+    script = (
+        f"Disable-NetAdapter -Name {_ps_quote(name)} -Confirm:$false -ErrorAction Stop; "
+        "Start-Sleep -Milliseconds 1000; "
+        f"Enable-NetAdapter -Name {_ps_quote(name)} -Confirm:$false -ErrorAction Stop; 'ok'"
+    )
+    return run_powershell(script)
+
+
 def get_interface_metric_state(if_index):
     """读取 IPv4 接口跃点设置，返回可用于恢复的字典。"""
     if if_index is None:
@@ -456,8 +550,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("840x720")
-        root.minsize(820, 680)
+        root.geometry("840x760")
+        root.minsize(820, 700)
 
         self.wifi_name = tk.StringVar()
         self.intra_name = tk.StringVar()
@@ -476,6 +570,9 @@ class App:
         self.managed_routes = []
         self.wifi_metric_state = None
         self._save_job = None
+        # 网卡枚举结果：真实名 -> 信息；下拉显示名 -> 真实名
+        self.adapter_info = {}
+        self.adapter_map = {}
 
         self.build_ui()
         self.load_adapters()
@@ -616,6 +713,15 @@ class App:
         tk.Label(frm, textvariable=self.intra_link_state, anchor="w").grid(
             row=7, column=2, sticky="w", padx=8, pady=(3, 7))
 
+        # 网卡被禁用/设备异常时，可直接在这里启用或重启
+        tk.Label(frm, text="网卡操作:").grid(row=8, column=0, sticky="e", padx=8, pady=(0, 7))
+        ttk.Button(frm, text="启用 / 重启",
+                   command=lambda: self.enable_selected_adapter("wifi")).grid(
+            row=8, column=1, sticky="w", padx=8, pady=(0, 7))
+        ttk.Button(frm, text="启用 / 重启",
+                   command=lambda: self.enable_selected_adapter("intra")).grid(
+            row=8, column=2, sticky="w", padx=8, pady=(0, 7))
+
         # 内网网段区
         frm2 = tk.LabelFrame(
             self.root,
@@ -669,19 +775,61 @@ class App:
         self.log.configure(state="disabled")
 
     def load_adapters(self):
-        names = get_adapter_names()
-        self.wifi_combo["values"] = names
-        self.intra_combo["values"] = names
+        """枚举网卡（含已禁用/设备异常），并记录「显示名 → 真实网卡名」映射。"""
+        adapters = get_adapters()
+        self.adapter_info = {a["name"]: a for a in adapters}
+        self.adapter_map = {self._display_name(a): a["name"] for a in adapters}
+        values = [self._display_name(a) for a in adapters]
+        self.wifi_combo["values"] = values
+        self.intra_combo["values"] = values
+
+    @staticmethod
+    def _display_name(adapter):
+        """已禁用/设备异常的网卡在下拉里带状态后缀，一眼能认出来。"""
+        status = adapter.get("status", "")
+        if status in ("已连接", "未连接", ""):
+            return adapter["name"]
+        return f"{adapter['name']}（{status}）"
+
+    def _adapter_name(self, var):
+        """下拉显示名 → 真实网卡名（去掉状态后缀）。"""
+        text = var.get().strip()
+        if text in self.adapter_map:
+            return self.adapter_map[text]
+        # 状态后缀可能已过期（例如刚启用成功），退回去掉后缀的基础名
+        if "（" in text:
+            base = text.split("（")[0].strip()
+            if base in self.adapter_info:
+                return base
+        return text
+
+    def _display_for(self, real_name):
+        """真实网卡名 → 下拉显示名（有后缀就带上）。"""
+        for display, name in self.adapter_map.items():
+            if name == real_name:
+                return display
+        return real_name
 
     def refresh_interfaces(self):
         self.load_adapters()
-        self.wifi_link_state.set(
-            get_adapter_state(self.wifi_name.get()) if self.wifi_name.get() else "未选择")
-        self.intra_link_state.set(
-            get_adapter_state(self.intra_name.get()) if self.intra_name.get() else "未选择")
+        # 状态变化后把下拉文字同步成最新显示名（可能带后缀，也可能去掉后缀）
+        for var in (self.wifi_name, self.intra_name):
+            text = var.get().strip()
+            if text and text not in self.adapter_map:
+                var.set(self._display_for(self._adapter_name(var)))
+        for var, state_var in ((self.wifi_name, self.wifi_link_state),
+                               (self.intra_name, self.intra_link_state)):
+            if not var.get():
+                state_var.set("未选择")
+                continue
+            name = self._adapter_name(var)
+            adapter = self.adapter_info.get(name)
+            state_var.set(adapter["status"] if adapter else get_adapter_state(name))
         groups = (
-            (self.wifi_name.get(), self.wifi_ip, self.wifi_mask, self.wifi_gw, self.wifi_dns),
-            (self.intra_name.get(), self.intra_ip, self.intra_mask, self.intra_gw, self.intra_dns),
+            (self._adapter_name(self.wifi_name), self.wifi_ip, self.wifi_mask,
+             self.wifi_gw, self.wifi_dns),
+            (self._adapter_name(self.intra_name), self.intra_ip, self.intra_mask,
+             self.intra_gw, self.intra_dns),
         )
         for name, ip_var, mask_var, gw_var, dns_var in groups:
             if not name:
@@ -711,7 +859,7 @@ class App:
              self.e_intra_ip, self.e_intra_mask, self.e_intra_gw, self.e_intra_dns),
         )
         for var, btn_dhcp, btn_manual, ip_entry, mask_entry, gw_entry, dns_entry in groups:
-            name = var.get()
+            name = self._adapter_name(var)
             if not name:
                 continue
             dhcp = get_dhcp_enabled(name)
@@ -743,7 +891,7 @@ class App:
         if not is_admin():
             messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
             return
-        name = self.wifi_name.get() if which == "wifi" else self.intra_name.get()
+        name = self._adapter_name(self.wifi_name if which == "wifi" else self.intra_name)
         if not name:
             messagebox.showwarning("提示", "请先选择网卡。")
             return
@@ -794,8 +942,8 @@ class App:
         if not is_admin():
             messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
             return
-        wifi_name = self.wifi_name.get()
-        intra_name = self.intra_name.get()
+        wifi_name = self._adapter_name(self.wifi_name)
+        intra_name = self._adapter_name(self.intra_name)
         if wifi_name and intra_name and wifi_name.casefold() == intra_name.casefold():
             messagebox.showerror("网卡选择错误", "外网网卡和内网网卡不能是同一块网卡。")
             return
@@ -803,9 +951,9 @@ class App:
         self.log_msg("应用 IP / 网关 / DNS 设置...")
 
         configs = [
-            ("WiFi", self.wifi_name.get(), self.wifi_ip.get(),
+            ("WiFi", wifi_name, self.wifi_ip.get(),
              self.wifi_mask.get(), self.wifi_gw.get(), self.wifi_dns.get(), self.wifi_mask),
-            ("内网", self.intra_name.get(), self.intra_ip.get(),
+            ("内网", intra_name, self.intra_ip.get(),
              self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
         ]
         for label, name, ip_val, mask_raw, gw_val, dns_val, mask_var in configs:
@@ -970,12 +1118,45 @@ class App:
                 return (999, n)
         return sorted(nets, key=key)
 
+    def enable_selected_adapter(self, which):
+        """启用或重启所选网卡：普通禁用直接启用，设备异常（如 Code 43）则重启设备。"""
+        if not is_admin():
+            messagebox.showerror("需要管理员权限", "启用网卡需要管理员权限，请以管理员身份运行后重试。")
+            return
+        var = self.wifi_name if which == "wifi" else self.intra_name
+        name = self._adapter_name(var)
+        if not name:
+            messagebox.showwarning("提示", "请先选择网卡。")
+            return
+        adapter = self.adapter_info.get(name, {})
+        status = adapter.get("status", "未知")
+        self.log_msg("=" * 40)
+        if status == "已连接":
+            self.log_msg(f"  - {name} 已经是「已连接」，无需启用。")
+            return
+        if status == "设备不在位":
+            self.log_msg(f"  - {name} 设备不在位：硬件没被系统识别，需先在设备管理器排查。")
+            return
+        if status.startswith("设备异常"):
+            self.log_msg(f"重启网卡 {name}（当前：{status}）...")
+            code, out, err = restart_adapter(name, adapter.get("instance_id", ""))
+        else:
+            self.log_msg(f"启用网卡 {name}（当前：{status}）...")
+            code, out, err = enable_adapter(name)
+        if code == 0:
+            self.log_msg("  ✓ 已下发命令，2 秒后自动刷新网卡列表")
+            self.root.after(2000, self.refresh_interfaces)
+        else:
+            self.log_msg(f"  ✗ 操作失败：{err or out}")
+            self.log_msg("    反复失败时，请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
+
     def enable(self):
+        """开启分流。"""
         if not is_admin():
             messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
             return
-        wifi = self.wifi_name.get()
-        intra = self.intra_name.get()
+        wifi = self._adapter_name(self.wifi_name)
+        intra = self._adapter_name(self.intra_name)
         if not wifi or not intra:
             messagebox.showwarning("提示", "请先选择外网网卡和内网网卡。")
             return
@@ -1113,8 +1294,8 @@ class App:
 
         intra_gw = self.intra_gw.get()
         tests = [
-            ("内网网关", intra_gw, self.intra_ip.get(), self.intra_name.get()),
-            ("外网 DNS", "223.5.5.5", self.wifi_ip.get(), self.wifi_name.get()),
+            ("内网网关", intra_gw, self.intra_ip.get(), self._adapter_name(self.intra_name)),
+            ("外网 DNS", "223.5.5.5", self.wifi_ip.get(), self._adapter_name(self.wifi_name)),
         ]
         for label, target, source_ip, expected_name in tests:
             if not _looks_like_ip(target):
@@ -1256,8 +1437,8 @@ class App:
     def save(self):
         """实时保存当前配置到文件(无弹窗)。"""
         cfg = {
-            "wifi_name": self.wifi_name.get(),
-            "intra_name": self.intra_name.get(),
+            "wifi_name": self._adapter_name(self.wifi_name),
+            "intra_name": self._adapter_name(self.intra_name),
             "wifi_gw": self.wifi_gw.get(),
             "intra_gw": self.intra_gw.get(),
             "wifi_ip": self.wifi_ip.get(),
@@ -1278,6 +1459,9 @@ class App:
             return
         self.wifi_name.set(cfg.get("wifi_name", ""))
         self.intra_name.set(cfg.get("intra_name", ""))
+        # 配置里存真实网卡名；若该网卡已禁用/异常，换成带状态后缀的显示名
+        self.wifi_name.set(self._display_for(self.wifi_name.get()))
+        self.intra_name.set(self._display_for(self.intra_name.get()))
         self.wifi_gw.set(cfg.get("wifi_gw", ""))
         self.intra_gw.set(cfg.get("intra_gw", ""))
         self.wifi_ip.set(cfg.get("wifi_ip", ""))
@@ -1305,7 +1489,9 @@ class App:
             else None
         )
 
-        if self.wifi_name.get() and self.wifi_name.get().casefold() == self.intra_name.get().casefold():
+        wifi_real = self._adapter_name(self.wifi_name)
+        intra_real = self._adapter_name(self.intra_name)
+        if wifi_real and wifi_real.casefold() == intra_real.casefold():
             self.intra_name.set("")
             self.intra_ip.set("")
             self.intra_mask.set("")
