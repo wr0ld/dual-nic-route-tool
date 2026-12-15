@@ -12,7 +12,7 @@ Windows 图形化双网卡路由配置工具，适用于以下场景：
 + 最新版本下载：[GitHub Releases](https://github.com/wr0ld/dual-nic-route-tool/releases/latest)
 + EXE 直接下载：[dual-nic-route-tool.exe](https://github.com/wr0ld/dual-nic-route-tool/releases/download/v1.0.0/dual-nic-route-tool.exe)
 
-下载 `dual-nic-route-tool.exe` 后，建议放入单独目录并以管理员身份运行。程序会在 EXE 同目录创建 `route_config.json`。
+下载 `dual-nic-route-tool.exe` 后，建议放入单独目录，双击运行并在 UAC 提示中点“是”。程序会在 EXE 同目录创建 `route_config.json`。
 
 打包产物默认名为 `双网卡路由工具.exe`，上传到 Releases 时才改名为 `dual-nic-route-tool.exe`，两者是同一个程序。
 
@@ -40,9 +40,9 @@ Windows 图形化双网卡路由配置工具，适用于以下场景：
 + IPv4 网络。
 + 执行网络修改时需要管理员权限。
 
-建议右键单击 `dist\双网卡路由工具.exe`，选择 **以管理员身份运行**。
+EXE 已内嵌管理员权限清单：双击运行会弹出 UAC 确认框，点“是”即可；也可以右键单击 `dist\双网卡路由工具.exe`，选择 **以管理员身份运行**。
 
-普通权限可以查看部分信息，但以下操作可能失败：
+以普通权限运行源码时，可以查看部分信息，但以下操作可能失败：
 
 + 修改 IP、网关、子网掩码或 DNS。
 + 添加或删除路由。
@@ -224,17 +224,15 @@ python -m pip install pyinstaller
 在项目目录执行：
 
 ```powershell
-python -m PyInstaller --noconfirm --clean --onefile --windowed `
+python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
   --name "双网卡路由工具" `
   --distpath ".\dist" `
   ".\双网卡路由工具.py"
 ```
 
-如果需要程序启动时自动请求管理员权限，可以在打包参数中增加：
+`--uac-admin` 会给 EXE 内嵌 `requireAdministrator` 清单，双击即触发 UAC 提权。只有自己临时调试、不想看到提权框时才去掉它；直接运行源码不受影响，源码方式仍需在管理员终端中执行。
 
-```latex
---uac-admin
-```
+重新打包前请确认旧 EXE 没有在运行，否则 PyInstaller 会报 `WinError 5` 拒绝访问（单文件版会残留子进程，可在任务管理器中结束）。
 
 ## 项目文件
 ```latex
