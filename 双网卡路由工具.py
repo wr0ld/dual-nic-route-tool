@@ -559,8 +559,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("双网卡路由分流工具")
-        root.geometry("1200x900")
-        root.minsize(1120, 700)
+        root.geometry("1220x900")
+        root.minsize(1140, 700)
 
         self.wifi_name = tk.StringVar()
         self.intra_name = tk.StringVar()
@@ -753,9 +753,21 @@ class App:
 
         # 网卡详情：默认收起，点按钮展开（并入本区块底部，左右两栏对齐）
         self.detail_visible = False
+        detail_btns = ttk.Frame(frm)
+        detail_btns.grid(row=8, column=3, sticky="w", padx=8, pady=(0, 7))
         self.btn_detail = ttk.Button(
-            frm, text="展开网卡详情 ▾", width=18, command=self.toggle_details)
-        self.btn_detail.grid(row=8, column=3, sticky="w", padx=8, pady=(0, 7))
+            detail_btns, text="展开详情 ▾", width=10, command=self.toggle_details)
+        self.btn_detail.pack(side="left")
+        self.btn_copy_detail = ttk.Button(
+            detail_btns, text="复制", width=6, command=self.copy_details)
+        self.btn_copy_detail.pack(side="left", padx=(6, 0))
+
+        # 只读字段（DHCP 自动获取时）用灰底区分，让人一眼看出不能编辑
+        style = ttk.Style(self.root)
+        style.configure("Locked.TEntry", fieldbackground="#ececec", foreground="#6b6b6b")
+        style.map("Locked.TEntry",
+                  fieldbackground=[("readonly", "#ececec")],
+                  foreground=[("readonly", "#6b6b6b")])
 
         self.detail_frame = ttk.Frame(frm)
         self.detail_frame.grid(row=9, column=0, columnspan=4, sticky="we",
@@ -846,10 +858,22 @@ class App:
         self.detail_visible = not self.detail_visible
         if self.detail_visible:
             self.detail_frame.grid()
-            self.btn_detail.configure(text="收起网卡详情 ▴")
+            self.btn_detail.configure(text="收起详情 ▴")
         else:
             self.detail_frame.grid_remove()
-            self.btn_detail.configure(text="展开网卡详情 ▾")
+            self.btn_detail.configure(text="展开详情 ▾")
+
+    def copy_details(self):
+        """把两块网卡的详情整理成文本放进剪贴板。"""
+        lines = []
+        for key, label in (("wifi", "外网网卡"), ("intra", "内网网卡")):
+            lines.append(label)
+            for field, var in self.detail_vars[key].items():
+                lines.append(f"  {field}: {var.get()}")
+            lines.append("")
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(lines).rstrip())
+        self.log_msg("已复制网卡详情到剪贴板。")
 
     def _log_append(self, text):
         self.log.configure(state="normal")
@@ -1049,18 +1073,16 @@ class App:
             if not name:
                 continue
             dhcp = get_dhcp_enabled(name)
+            entries = (ip_entry, mask_entry, gw_entry, dns_entry)
             if dhcp is True:
                 self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=True)
-                ip_entry.config(state="readonly")
-                mask_entry.config(state="readonly")
-                gw_entry.config(state="readonly")
-                dns_entry.config(state="readonly")
+                # 只读字段用灰底样式，视觉上明确“这里不能改”
+                for entry in entries:
+                    entry.configure(state="readonly", style="Locked.TEntry")
             else:
                 self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=False)
-                ip_entry.config(state="normal")
-                mask_entry.config(state="normal")
-                gw_entry.config(state="normal")
-                dns_entry.config(state="normal")
+                for entry in entries:
+                    entry.configure(state="normal", style="TEntry")
 
     @staticmethod
     def _highlight_mode(btn_dhcp, btn_manual, dhcp_is_on):
