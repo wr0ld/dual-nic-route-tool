@@ -1,0 +1,18 @@
+{
+  "wifi_name": "WLAN",
+  "intra_name": "以太网",
+  "wifi_gw": "10.0.0.1",
+  "intra_gw": "192.168.1.1",
+  "wifi_ip": "10.0.0.21",
+  "intra_ip": "192.168.1.10",
+  "wifi_mask": "255.255.255.0",
+  "intra_mask": "255.255.255.0",
+  "wifi_dns": "223.5.5.5, 119.29.29.29",
+  "intra_dns": "",
+  "networks": [
+    "192.168.1.0/24",
+    "172.16.0.0/12"
+  ],
+  "managed_routes": [],
+  "wifi_metric_state": null
+}

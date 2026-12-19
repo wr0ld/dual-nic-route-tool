@@ -228,6 +228,8 @@ dist\route_config.json
 
 不要在分流开启期间手动删除或修改 `managed_routes` 和 `wifi_metric_state`，否则可能无法完整还原状态。
 
+每个字段的含义、完整示例和“交给 AI 修改”的提示词模板，见 [配置文件说明](docs/route_config.md)；可直接复制修改的示例文件见 [route_config.example.json](route_config.example.json)。
+
 ## 安全设计
 + 所有系统命令均通过参数数组执行，不使用 `shell=True`。
 + 外网和内网网卡不能相同。
@@ -297,6 +299,9 @@ PyInstaller 6 自带 `sv_ttk` hook，会自动打包主题的 `.tcl` 与图片�
 ```latex
 双网卡路由工具.py                  Python 源码
 README.md                          使用说明
+route_config.example.json          配置文件示例（地址为虚构）
+docs/route_config.md               配置文件字段说明与 AI 提示词
+docs/screenshot.png                界面示例图
 dist\双网卡路由工具.exe            当前可执行程序（发布名 dual-nic-route-tool.exe）
 dist\route_config.json             运行配置
 ```
