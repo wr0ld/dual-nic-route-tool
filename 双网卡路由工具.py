@@ -649,6 +649,8 @@ class App:
         self._auto_repaired = set()
         # 已经提示过“没拿到 DHCP”的网卡，避免每次刷新都重复刷屏
         self._apipa_warned = set()
+        # 点「手动」后的待填写状态：None=跟随系统，manual=手动可编辑、等待点「应用」
+        self.ip_modes = {"wifi": None, "intra": None}
 
         self.build_ui()
         self.load_adapters()
@@ -693,6 +695,7 @@ class App:
 
     def _on_adapter_selected(self, which):
         """网卡切换后:重新填充该网卡地址并刷新 IP 来源标签。"""
+        self.ip_modes[which] = None
         variables = (
             (self.wifi_ip, self.wifi_mask, self.wifi_gw, self.wifi_dns)
             if which == "wifi"
@@ -1018,12 +1021,12 @@ class App:
             if status != "已禁用" and not status.startswith("设备异常"):
                 self._auto_repaired.discard(name)
         groups = (
-            (self._adapter_name(self.wifi_name), self.wifi_ip, self.wifi_mask,
+            ("wifi", self._adapter_name(self.wifi_name), self.wifi_ip, self.wifi_mask,
              self.wifi_gw, self.wifi_dns),
-            (self._adapter_name(self.intra_name), self.intra_ip, self.intra_mask,
+            ("intra", self._adapter_name(self.intra_name), self.intra_ip, self.intra_mask,
              self.intra_gw, self.intra_dns),
         )
-        for name, ip_var, mask_var, gw_var, dns_var in groups:
+        for which, name, ip_var, mask_var, gw_var, dns_var in groups:
             if not name:
                 continue
             info = get_if_info(name)
@@ -1036,8 +1039,9 @@ class App:
                 (gw_var, info.get("gw", "")),
                 (dns_var, current_dns),
             )
+            manual_pending = self.ip_modes.get(which) == "manual"
             for var, value in values:
-                if dhcp is True or not var.get():
+                if (dhcp is True and not manual_pending) or not var.get():
                     var.set(value)
             self.adapter_view[name] = {
                 "ip": info.get("ip", ""),
@@ -1142,16 +1146,22 @@ class App:
     def _update_ip_source(self):
         """检测每块网卡的 IP 来源,高亮对应按钮并锁定/解锁 IP/网关/DNS 框。"""
         groups = (
-            (self.wifi_name, self.btn_wifi_dhcp, self.btn_wifi_manual,
+            ("wifi", self.wifi_name, self.btn_wifi_dhcp, self.btn_wifi_manual,
              self.e_wifi_ip, self.e_wifi_mask, self.e_wifi_gw, self.e_wifi_dns),
-            (self.intra_name, self.btn_intra_dhcp, self.btn_intra_manual,
+            ("intra", self.intra_name, self.btn_intra_dhcp, self.btn_intra_manual,
              self.e_intra_ip, self.e_intra_mask, self.e_intra_gw, self.e_intra_dns),
         )
-        for var, btn_dhcp, btn_manual, ip_entry, mask_entry, gw_entry, dns_entry in groups:
+        for which, var, btn_dhcp, btn_manual, ip_entry, mask_entry, gw_entry, dns_entry in groups:
             name = self._adapter_name(var)
             if not name:
                 continue
-            dhcp = get_dhcp_enabled(name)
+            mode = self.ip_modes.get(which)
+            if mode == "manual":
+                dhcp = False
+            elif mode == "dhcp":
+                dhcp = True
+            else:
+                dhcp = get_dhcp_enabled(name)
             entries = (ip_entry, mask_entry, gw_entry, dns_entry)
             if dhcp is True:
                 self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=True)
@@ -1207,26 +1217,16 @@ class App:
             else:
                 self.log_msg(f"  {name} 原本就是 DHCP 自动获取，无需切换")
         else:
-            # 切到手动:需要 IP、掩码和网关
-            ip_val = (self.wifi_ip.get() if which == "wifi" else self.intra_ip.get()).strip()
-            mask_raw = (self.wifi_mask.get() if which == "wifi" else self.intra_mask.get()).strip()
-            gw_val = (self.wifi_gw.get() if which == "wifi" else self.intra_gw.get()).strip()
-            mask_val = normalize_mask(mask_raw)
-            if not _looks_like_ip(ip_val) or not mask_val or not _looks_like_ip(gw_val):
-                messagebox.showwarning("提示", "切到手动需要填写有效的本机 IP、子网掩码和网关。")
-                return
-            code, out, err = run(["netsh", "interface", "ip", "set", "address",
-                                  "name=" + name, "static", ip_val,
-                                  mask_val, gw_val])
-            if code != 0:
-                self.log_msg(f"✗ {name} 切换到手动失败: {err or out}")
-                return
-            if which == "wifi":
-                self.wifi_mask.set(mask_val)
-            else:
-                self.intra_mask.set(mask_val)
-            self.log_msg(f"✓ {name} 已切换到手动静态(IP={ip_val} 掩码={mask_val} 网关={gw_val})")
+            # 切到手动：只解锁输入框让用户填写，点「应用 IP/网关/DNS」时再写入系统
+            self.ip_modes[which] = "manual"
+            self._update_ip_source()
+            label = "WiFi" if which == "wifi" else "内网"
+            self.log_msg(f"{label}[{name}] 已切到手动：请填写本机 IP、掩码、网关和 DNS，"
+                         "再点『应用 IP/网关/DNS』。")
+            return
 
+        # 切到 DHCP 成功后，模式跟随系统
+        self.ip_modes[which] = None
         # 刷新界面状态
         self.refresh_interfaces()
 
@@ -1236,9 +1236,11 @@ class App:
         notes = []
         if wifi and self._adapter_name(self.wifi_name) != wifi:
             self.wifi_name.set(self._display_for(wifi))
+            self.ip_modes["wifi"] = None
             notes.append(f"外网={wifi}")
         if intra and self._adapter_name(self.intra_name) != intra:
             self.intra_name.set(self._display_for(intra))
+            self.ip_modes["intra"] = None
             notes.append(f"内网={intra}")
         if intra_gw and self.intra_gw.get().strip() != intra_gw:
             self.intra_gw.set(intra_gw)
@@ -1276,17 +1278,18 @@ class App:
         self.log_rule("应用 IP / 网关 / DNS 设置")
 
         configs = [
-            ("WiFi", wifi_name, self.wifi_ip.get(),
+            ("wifi", "WiFi", wifi_name, self.wifi_ip.get(),
              self.wifi_mask.get(), self.wifi_gw.get(), self.wifi_dns.get(), self.wifi_mask),
-            ("内网", intra_name, self.intra_ip.get(),
+            ("intra", "内网", intra_name, self.intra_ip.get(),
              self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
         ]
         skipped = []
-        for label, name, ip_val, mask_raw, gw_val, dns_val, mask_var in configs:
+        for which, label, name, ip_val, mask_raw, gw_val, dns_val, mask_var in configs:
             if not name:
                 continue
             # DHCP 网卡:IP/网关/DNS 全自动,跳过手动设置（最后合并成一行提示）
-            if get_dhcp_enabled(name) is True:
+            # 用户点过「手动」的网卡即使系统当前仍是 DHCP，也按手动值写入
+            if self.ip_modes.get(which) != "manual" and get_dhcp_enabled(name) is True:
                 skipped.append(f"{label}[{name}]")
                 continue
 
@@ -1347,6 +1350,9 @@ class App:
                         self.log_msg(f"  ✓ {label}[{name}]: 备用 DNS {i - 1}={ip}")
                     else:
                         self.log_msg(f"  ✗ {name} 设 DNS {ip} 失败: {err or out}")
+
+            # 写入手动值成功后，模式回到跟随系统
+            self.ip_modes[which] = None
 
         if skipped:
             self.log_msg("  " + "、".join(skipped) + " 都是 DHCP 自动获取，跳过手动设置")
