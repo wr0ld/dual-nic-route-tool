@@ -41,13 +41,21 @@ VIRTUAL_HINTS = ("virtual", "vmware", "virtualbox", "vbox", "tap-", "tap ", "vpn
 
 
 # ---------------------------------------------------------------- 底层命令
-def run(cmd):
-    """执行命令,返回 (returncode, stdout, stderr)。字节读取 + 自适应当码。"""
+def run(cmd, timeout=60):
+    """执行命令,返回 (returncode, stdout, stderr)。字节读取 + 自适应当码。
+
+    带超时保护：命令意外挂起时不会让后台任务永久卡住。
+    """
     startupinfo = None
     if os.name == "nt":
         startupinfo = subprocess.STARTUPINFO()
         startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    p = subprocess.run(cmd, capture_output=True, startupinfo=startupinfo)
+    try:
+        p = subprocess.run(cmd, capture_output=True, startupinfo=startupinfo, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 1, "", f"命令执行超时（{timeout} 秒）"
+    except OSError as exc:
+        return 1, "", str(exc)
 
     def _dec(data):
         if not data:
@@ -192,31 +200,61 @@ def get_adapters():
 def _get_pnp_map():
     """用 pnputil 的 CSV 输出快速取网卡设备的状态与错误码。"""
     code, out, _ = run(["pnputil", "/enum-devices", "/class", "Net", "/format", "csv"])
+    result = {}
+    if code == 0 and out:
+        try:
+            rows = list(csv.reader(out.splitlines()))
+        except csv.Error:
+            rows = []
+        if len(rows) >= 2:
+            header = [h.strip().casefold() for h in rows[0]]
+            iid_col = header.index("instanceid") if "instanceid" in header else 0
+            status_col = header.index("status") if "status" in header else 5
+            problem_col = header.index("problemcode") if "problemcode" in header else 6
+            for row in rows[1:]:
+                if len(row) <= max(iid_col, status_col, problem_col):
+                    continue
+                iid = row[iid_col].strip()
+                if not iid:
+                    continue
+                status = row[status_col].strip().casefold()
+                try:
+                    problem = int(row[problem_col].strip() or 0)
+                except ValueError:
+                    problem = 0
+                result[iid.casefold()] = (status, problem)
+    if result:
+        return result
+    return _get_pnp_map_ps()
+
+
+def _get_pnp_map_ps():
+    """pnputil 不可用时的兜底：用 Get-PnpDevice 取设备状态与错误码（较慢）。"""
+    script = (
+        "$rows=@(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | "
+        "ForEach-Object { [pscustomobject]@{iid=[string]$_.InstanceId; "
+        "status=[string]$_.Status; problem=[int]$_.Problem} }); "
+        "ConvertTo-Json -InputObject $rows -Compress"
+    )
+    code, out, _ = run_powershell(script)
     if code != 0 or not out:
         return {}
     try:
-        rows = list(csv.reader(out.splitlines()))
-    except csv.Error:
+        data = json.loads(out)
+    except json.JSONDecodeError:
         return {}
-    if len(rows) < 2:
-        return {}
-    header = [h.strip().casefold() for h in rows[0]]
-    iid_col = header.index("instanceid") if "instanceid" in header else 0
-    status_col = header.index("status") if "status" in header else 5
-    problem_col = header.index("problemcode") if "problemcode" in header else 6
+    if isinstance(data, dict):
+        data = [data]
     result = {}
-    for row in rows[1:]:
-        if len(row) <= max(iid_col, status_col, problem_col):
-            continue
-        iid = row[iid_col].strip()
+    for item in data or []:
+        iid = str(item.get("iid") or "").strip()
         if not iid:
             continue
-        status = row[status_col].strip().casefold()
         try:
-            problem = int(row[problem_col].strip() or 0)
-        except ValueError:
+            problem = int(item.get("problem") or 0)
+        except (TypeError, ValueError):
             problem = 0
-        result[iid.casefold()] = (status, problem)
+        result[iid.casefold()] = (str(item.get("status") or "").strip().casefold(), problem)
     return result
 
 
@@ -473,11 +511,6 @@ def normalize_mask(value):
         return None
 
 
-def get_dns(name):
-    """获取指定网卡的 DNS 服务器。返回字符串(多个用逗号分隔),自动获取时返回空。"""
-    return get_if_details(name)["dns"]
-
-
 def get_dhcp_enabled(name):
     """判断指定网卡的 IP 是否由 DHCP 自动获取。返回 True/False/None(未知)。"""
     return get_if_details(name)["dhcp"]
@@ -669,6 +702,10 @@ class App:
         self.adapter_map = {}
         # 详情区用的实时数据：真实名 -> {ip, mask, gw, dns}
         self.adapter_view = {}
+        # 缓存每块网卡的 DHCP 状态，避免界面操作时再同步执行 netsh
+        self.dhcp_cache = {}
+        # 忙碌时保存输入框原来的状态（normal/readonly/disabled），结束后还原
+        self._busy_saved_states = {}
         # 本次运行已经自动修复过的网卡，避免反复重启造成循环
         self._auto_repaired = set()
         # 已经提示过“没拿到 DHCP”的网卡，避免每次刷新都重复刷屏
@@ -716,18 +753,25 @@ class App:
         self.save()
 
     def _on_close(self):
-        """关窗前把还没落盘的输入立即写入配置。"""
+        """关窗前等后台任务完成，确保系统变更已记录，再落盘退出。"""
         if self._task_running:
-            if not messagebox.askyesno(
-                    "提示", "有操作正在后台处理，现在退出可能导致配置未保存。确定退出吗？"):
-                return
+            if not self._closing:
+                self._closing = True
+                self.log_msg("后台操作尚未完成，完成后自动退出…")
+                self.busy_var.set("正在完成操作，完成后退出…")
+            return
         self._closing = True
+        self._finish_close()
+
+    def _finish_close(self):
+        """立即落盘尚未保存的内容并销毁窗口。"""
         if self._save_job is not None:
             try:
                 self.root.after_cancel(self._save_job)
             except tk.TclError:
                 pass
-            self._flush_save()
+            self._save_job = None
+        self.save()
         self.root.destroy()
 
     # ---------- 后台任务 ----------
@@ -735,13 +779,16 @@ class App:
         """收集需要随任务禁用/恢复的交互控件。"""
         found = []
         for child in widget.winfo_children():
-            if isinstance(child, (ttk.Button, ttk.Combobox, ttk.Checkbutton)):
+            if isinstance(child, (ttk.Button, ttk.Combobox, ttk.Checkbutton,
+                                  ttk.Entry, tk.Entry)):
+                found.append(child)
+            elif child is getattr(self, "net_txt", None):
                 found.append(child)
             found.extend(self._collect_busy_widgets(child))
         return found
 
     def _set_busy(self, busy, text="处理中…"):
-        """切换忙碌状态：禁用按钮/下拉框，避免并发操作与误导。"""
+        """切换忙碌状态：禁用按钮/下拉框/输入框，避免并发操作与误改。"""
         try:
             self.root.configure(cursor="watch" if busy else "")
         except tk.TclError:
@@ -749,10 +796,22 @@ class App:
         self.busy_var.set(text if busy else "")
         for w in getattr(self, "_busy_widgets", []):
             try:
-                if busy:
-                    w.state(["disabled"])
+                if isinstance(w, (ttk.Button, ttk.Combobox, ttk.Checkbutton)):
+                    if busy:
+                        w.state(["disabled"])
+                    else:
+                        w.state(["!disabled"])
+                elif isinstance(w, ttk.Entry):
+                    if busy:
+                        w.state(["disabled"])
+                    else:
+                        w.state(["!disabled"])
+                elif busy:
+                    self._busy_saved_states[w] = w.cget("state")
+                    w.configure(state="disabled")
                 else:
-                    w.state(["!disabled"])
+                    saved = self._busy_saved_states.pop(w, "normal")
+                    w.configure(state=saved)
             except tk.TclError:
                 pass
 
@@ -779,8 +838,6 @@ class App:
 
     def _poll_task(self):
         """界面线程轮询后台结果（Tk 控件只能由主线程操作）。"""
-        if self._closing:
-            return
         try:
             ok, payload, done = self._ui_queue.get_nowait()
         except queue.Empty:
@@ -795,11 +852,16 @@ class App:
                 self.log_msg(f"界面更新失败：{exc}")
         else:
             self.log_msg(f"操作失败：{payload}")
+            # 首次启动自动检测失败时兜底刷新一次，避免下拉框一直为空
+            if not self.wifi_combo["values"] and not self._closing:
+                self.refresh_interfaces()
         if self._refresh_pending and not self._task_running and not self._closing:
             self._refresh_pending = False
             repair = self._refresh_pending_repair
             self._refresh_pending_repair = False
             self.refresh_interfaces(auto_repair=repair)
+        if self._closing and not self._task_running:
+            self._finish_close()
 
     def _apply_single_mode(self):
         """切换「单网卡模式」：只显示并应用内网那列的网卡，隐藏分流/测试按钮。"""
@@ -1239,6 +1301,7 @@ class App:
             current_dns = detail["dns"]
             dhcp = detail["dhcp"]
             dhcp_override[name] = dhcp
+            self.dhcp_cache[name] = dhcp
             # DHCP 字段只读，应始终显示系统当前值；手动字段仅在为空时自动填充。
             values = (
                 (ip_var, info.get("ip", "")),
@@ -1289,10 +1352,11 @@ class App:
                 continue
             if name in self._auto_repaired:
                 continue
+            if any(t[0] == name for t in targets):
+                continue
             if not is_admin():
                 self.log_msg(f"  ! {label}网卡 {name} 当前为「{status}」，自动修复需要管理员权限。")
                 continue
-            self._auto_repaired.add(name)
             self.log_msg(f"  {label}网卡 {name} 当前为「{status}」，自动尝试修复...")
             targets.append((name, is_error, adapter.get("instance_id", "")))
         if not targets:
@@ -1320,7 +1384,12 @@ class App:
             if any_ok:
                 self.root.after(2000, self.refresh_interfaces)
 
-        self._start_task(work, done, "正在修复网卡…")
+        started = self._start_task(work, done, "正在修复网卡…")
+        if started:
+            for name, _is_error, _iid in targets:
+                self._auto_repaired.add(name)
+        else:
+            self.log_msg("  - 当前有其他操作在进行，暂未自动修复，稍后刷新重试。")
 
     def _render_adapter_details(self):
         """把两块已选网卡的信息填进详情网格（左右两栏，标签与值各自对齐）。"""
@@ -1388,7 +1457,7 @@ class App:
             elif dhcp_override and name in dhcp_override:
                 dhcp = dhcp_override[name]
             else:
-                dhcp = get_dhcp_enabled(name)
+                dhcp = self.dhcp_cache.get(name)
             entries = (ip_entry, mask_entry, gw_entry, dns_entry)
             if dhcp is True:
                 self._highlight_mode(btn_dhcp, btn_manual, dhcp_is_on=True)
@@ -1852,7 +1921,10 @@ class App:
 
         def done(result):
             if result.get("error"):
-                messagebox.showerror("接口错误", result["error"])
+                if self._closing:
+                    self.log_msg(f"接口错误：{result['error']}")
+                else:
+                    messagebox.showerror("接口错误", result["error"])
                 return
             self.log_rule(result["title"])
             for line in result["logs"]:
@@ -2060,10 +2132,30 @@ class App:
             # 找到当前选中的命令 key
             label = self.cmd_var.get()
             key = next((key for item_label, key in commands if item_label == label), "route")
+            if self._task_running or self._closing:
+                self.log_msg("当前有操作正在进行，请稍候再查看命令输出。")
+                return
             txt.configure(state="normal")
             txt.delete("1.0", "end")
-            txt.insert("1.0", self._cmd_output(key))
+            txt.insert("1.0", "正在读取…")
             txt.configure(state="disabled")
+
+            def work():
+                return self._cmd_output(key)
+
+            def done(output):
+                try:
+                    exists = win.winfo_exists()
+                except tk.TclError:
+                    exists = False
+                if not exists:
+                    return
+                txt.configure(state="normal")
+                txt.delete("1.0", "end")
+                txt.insert("1.0", output)
+                txt.configure(state="disabled")
+
+            self._start_task(work, done, "正在读取命令输出…")
 
         combo.bind("<<ComboboxSelected>>", render)
         render()
