@@ -693,6 +693,39 @@ class App:
             self._flush_save()
         self.root.destroy()
 
+    def _apply_single_mode(self):
+        """切换「单网卡模式」：只显示并应用内网那列的网卡，隐藏分流/测试按钮。"""
+        single = self.single_mode.get()
+        if single:
+            for widget in self._wifi_col_widgets:
+                widget.grid_remove()
+            for widget in self._intra_col_widgets:
+                widget.grid_configure(column=1)
+            self._intra_header.configure(text="单网卡配置")
+            self.btn_on.pack_forget()
+            self.btn_off.pack_forget()
+            self.btn_test.pack_forget()
+            self._detail_boxes["wifi"].grid_remove()
+            self._detail_boxes["intra"].grid_configure(column=0)
+            self._detail_boxes["intra"].configure(text="网卡详情")
+            self.log_msg("已进入单网卡模式：只修改「内网（网线）」这一列的网卡，分流功能已隐藏。")
+        else:
+            for widget in self._wifi_col_widgets:
+                widget.grid()
+            for widget in self._intra_col_widgets:
+                widget.grid_configure(column=2)
+            self._intra_header.configure(text="内网网卡 (网线)")
+            self.btn_route.pack_forget()
+            self.btn_on.pack(side="right", padx=4)
+            self.btn_off.pack(side="right", padx=4)
+            self.btn_test.pack(side="right", padx=4)
+            self.btn_route.pack(side="right", padx=4)
+            self._detail_boxes["wifi"].grid()
+            self._detail_boxes["intra"].grid_configure(column=1)
+            self._detail_boxes["intra"].configure(text="内网网卡")
+            self.log_msg("已退出单网卡模式：恢复双网卡分流配置。")
+        self.refresh_interfaces()
+
     def _on_adapter_selected(self, which):
         """网卡切换后:重新填充该网卡地址并刷新 IP 来源标签。"""
         self.ip_modes[which] = None
@@ -717,21 +750,31 @@ class App:
         right = ttk.Frame(container)
         right.pack(side="right", fill="both", padx=(0, 10), pady=10)
 
+        top_bar = ttk.Frame(left)
+        top_bar.pack(fill="x", padx=12, pady=(10, 2))
         tip = ttk.Label(
-            left,
+            top_bar,
             text="内网走网线 · 外网走 WiFi  ·  所有字段均可手动修改（需管理员运行）",
             foreground="#5f5f5f", anchor="w",
         )
-        tip.pack(fill="x", padx=12, pady=(10, 2))
+        tip.pack(side="left", fill="x", expand=True)
+        self.single_mode = tk.BooleanVar(value=False)
+        self.chk_single = ttk.Checkbutton(
+            top_bar, text="单网卡模式", variable=self.single_mode,
+            command=self._apply_single_mode)
+        self.chk_single.pack(side="right")
 
         # 网卡 + IP/网关 表格
         frm = ttk.LabelFrame(left, text="网卡与地址配置")
         frm.pack(fill="x", **pad)
 
         headers = ["外网网卡 (WiFi)", "内网网卡 (网线)"]
+        header_labels = []
         for col, h in enumerate(headers):
-            ttk.Label(frm, text=h, font=("", 10, "bold")).grid(
-                row=0, column=col + 1, sticky="w", padx=8, pady=(8, 4))
+            lbl = ttk.Label(frm, text=h, font=("", 10, "bold"))
+            lbl.grid(row=0, column=col + 1, sticky="w", padx=8, pady=(8, 4))
+            header_labels.append(lbl)
+        self._wifi_header, self._intra_header = header_labels
 
         # 网卡名行
         ttk.Label(frm, text="网卡名:").grid(row=1, column=0, sticky="e", padx=8, pady=3)
@@ -829,6 +872,7 @@ class App:
         self.detail_frame.grid(row=9, column=0, columnspan=4, sticky="we",
                                padx=8, pady=(0, 8))
         self.detail_vars = {}
+        self._detail_boxes = {}
         detail_rows = ["连接名", "状态", "型号", "MAC 地址", "接口索引", "链路速度",
                        "IPv4 地址", "网关", "DNS"]
         for col, (key, title) in enumerate((("wifi", "外网网卡"), ("intra", "内网网卡"))):
@@ -845,6 +889,19 @@ class App:
                     row=row, column=1, sticky="w", padx=(0, 10), pady=2)
                 vars_map[name] = var
             self.detail_vars[key] = vars_map
+            self._detail_boxes[key] = box
+        # 记录左右两列的控件：单网卡模式隐藏外网列，把内网列挪到第一列
+        self._wifi_col_widgets = []
+        self._intra_col_widgets = []
+        for w in frm.winfo_children():
+            gi = w.grid_info()
+            if not gi:
+                continue
+            col = int(gi.get("column", -1))
+            if col == 1:
+                self._wifi_col_widgets.append(w)
+            elif col == 2:
+                self._intra_col_widgets.append(w)
         self.detail_frame.grid_remove()
 
         # 内网网段区
@@ -885,14 +942,14 @@ class App:
         ttk.Label(frm3, textvariable=self.status_var, foreground="#c0392b",
                   font=("", 10, "bold")).pack(side="left", padx=6)
 
-        btn_on = ttk.Button(frm3, text="开启分流", command=self.enable)
-        btn_on.pack(side="right", padx=4)
-        btn_off = ttk.Button(frm3, text="关闭分流", command=self.disable)
-        btn_off.pack(side="right", padx=4)
-        btn_test = ttk.Button(frm3, text="测试连接", command=self.test_connection)
-        btn_test.pack(side="right", padx=4)
-        btn_route = ttk.Button(frm3, text="常用命令查看", command=self.show_route_table)
-        btn_route.pack(side="right", padx=4)
+        self.btn_on = ttk.Button(frm3, text="开启分流", command=self.enable)
+        self.btn_on.pack(side="right", padx=4)
+        self.btn_off = ttk.Button(frm3, text="关闭分流", command=self.disable)
+        self.btn_off.pack(side="right", padx=4)
+        self.btn_test = ttk.Button(frm3, text="测试连接", command=self.test_connection)
+        self.btn_test.pack(side="right", padx=4)
+        self.btn_route = ttk.Button(frm3, text="常用命令查看", command=self.show_route_table)
+        self.btn_route.pack(side="right", padx=4)
 
         # 日志：固定在右栏，占满高度
         log_frame = ttk.LabelFrame(right, text="运行日志")
@@ -1266,23 +1323,34 @@ class App:
         - DHCP 网卡:跳过(IP/网关/DNS 都自动分配,不手动设)
         - 手动网卡:设置静态 IP、掩码和网关;DNS 留空时改为 DHCP
         - 多个 DNS 使用逗号或空格分隔，按填写顺序设置
+        - 单网卡模式：只应用「内网（网线）」那一列的网卡
         """
         if not is_admin():
             messagebox.showerror("需要管理员权限", "请右键选择“以管理员身份运行”后重试。")
             return
         wifi_name = self._adapter_name(self.wifi_name)
         intra_name = self._adapter_name(self.intra_name)
-        if wifi_name and intra_name and wifi_name.casefold() == intra_name.casefold():
+        single = self.single_mode.get()
+        if single and not intra_name:
+            messagebox.showwarning("提示", "请先选择要修改的网卡。")
+            return
+        if not single and wifi_name and intra_name and wifi_name.casefold() == intra_name.casefold():
             messagebox.showerror("网卡选择错误", "外网网卡和内网网卡不能是同一块网卡。")
             return
         self.log_rule("应用 IP / 网关 / DNS 设置")
 
-        configs = [
-            ("wifi", "WiFi", wifi_name, self.wifi_ip.get(),
-             self.wifi_mask.get(), self.wifi_gw.get(), self.wifi_dns.get(), self.wifi_mask),
-            ("intra", "内网", intra_name, self.intra_ip.get(),
-             self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
-        ]
+        if single:
+            configs = [
+                ("intra", "网卡", intra_name, self.intra_ip.get(),
+                 self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
+            ]
+        else:
+            configs = [
+                ("wifi", "WiFi", wifi_name, self.wifi_ip.get(),
+                 self.wifi_mask.get(), self.wifi_gw.get(), self.wifi_dns.get(), self.wifi_mask),
+                ("intra", "内网", intra_name, self.intra_ip.get(),
+                 self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
+            ]
         skipped = []
         for which, label, name, ip_val, mask_raw, gw_val, dns_val, mask_var in configs:
             if not name:
