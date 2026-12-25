@@ -12,11 +12,14 @@
 以管理员身份运行。
 """
 
+import csv
 import ipaddress
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import messagebox, ttk
@@ -136,20 +139,15 @@ def get_adapters():
     """枚举全部网卡（含已禁用、设备异常的），返回 [{name, status, if_index, desc, media, instance_id}]。
 
     netsh 只能看到"IPv4 层可见"的网卡，被禁用的物理网卡根本不在其中，
-    所以这里用 Get-NetAdapter 枚举，再用 Get-PnpDevice 取设备错误码。
+    所以这里用 Get-NetAdapter 枚举，用 pnputil 取设备错误码（比 Get-PnpDevice 快几十倍）。
     """
     script = (
-        "$pnp=@{}; Get-PnpDevice -Class Net -ErrorAction SilentlyContinue | "
-        "ForEach-Object { if ($_.InstanceId) { $pnp[[string]$_.InstanceId] = $_ } }; "
         "$rows=@(Get-NetAdapter -ErrorAction Stop | ForEach-Object { "
-        "$id=[string]$_.PnpDeviceID; $prob=0; $pstat=''; "
-        "if ($id -and $pnp.ContainsKey($id)) { "
-        "$prob=[int]$pnp[$id].Problem; $pstat=[string]$pnp[$id].Status }; "
         "[pscustomobject]@{name=[string]$_.Name; if_index=[int]$_.ifIndex; "
         "raw=[string]$_.Status; desc=[string]$_.InterfaceDescription; "
         "media=[string]$_.MediaType; "
         "mac=[string]$_.MacAddress; speed=[string]$_.LinkSpeed; "
-        "instance_id=$id; pnp_status=$pstat; problem=$prob} }); "
+        "instance_id=[string]$_.PnpDeviceID} }); "
         "ConvertTo-Json -InputObject $rows -Compress"
     )
     code, out, _ = run_powershell(script)
@@ -161,10 +159,15 @@ def get_adapters():
             data = []
         if isinstance(data, dict):
             data = [data]
+        pnp_map = _get_pnp_map()
         for item in data:
             name = str(item.get("name", "")).strip()
             if not name:
                 continue
+            iid = str(item.get("instance_id") or "").strip()
+            pnp_status, problem = pnp_map.get(iid.casefold(), ("", 0))
+            status_item = dict(item)
+            status_item.update({"pnp_status": pnp_status, "problem": problem})
             adapters.append({
                 "name": name,
                 "if_index": int(item.get("if_index") or 0),
@@ -172,8 +175,8 @@ def get_adapters():
                 "media": str(item.get("media") or ""),
                 "mac": str(item.get("mac") or ""),
                 "speed": str(item.get("speed") or ""),
-                "instance_id": str(item.get("instance_id") or ""),
-                "status": _adapter_status(item),
+                "instance_id": iid,
+                "status": _adapter_status(status_item),
             })
     if adapters:
         # 已连接的排前面，其余按名称排序，避免禁用/虚拟网卡挤在最上面
@@ -184,6 +187,37 @@ def get_adapters():
              "mac": "", "speed": "",
              "instance_id": "", "status": get_adapter_state(n)}
             for n in get_adapter_names()]
+
+
+def _get_pnp_map():
+    """用 pnputil 的 CSV 输出快速取网卡设备的状态与错误码。"""
+    code, out, _ = run(["pnputil", "/enum-devices", "/class", "Net", "/format", "csv"])
+    if code != 0 or not out:
+        return {}
+    try:
+        rows = list(csv.reader(out.splitlines()))
+    except csv.Error:
+        return {}
+    if len(rows) < 2:
+        return {}
+    header = [h.strip().casefold() for h in rows[0]]
+    iid_col = header.index("instanceid") if "instanceid" in header else 0
+    status_col = header.index("status") if "status" in header else 5
+    problem_col = header.index("problemcode") if "problemcode" in header else 6
+    result = {}
+    for row in rows[1:]:
+        if len(row) <= max(iid_col, status_col, problem_col):
+            continue
+        iid = row[iid_col].strip()
+        if not iid:
+            continue
+        status = row[status_col].strip().casefold()
+        try:
+            problem = int(row[problem_col].strip() or 0)
+        except ValueError:
+            problem = 0
+        result[iid.casefold()] = (status, problem)
+    return result
 
 
 def _adapter_status(item):
@@ -347,33 +381,55 @@ def find_best_route(remote_ip):
         return None
 
 
-def get_if_info(name):
-    """获取网卡的 IP / 网关 / 掩码,返回 dict。"""
+def get_if_details(name):
+    """一次 netsh 读取网卡的 IP/掩码/网关、DNS 和 DHCP 状态。
+
+    返回 {"info": {ip, gw, mask}, "dns": "a, b", "dhcp": True/False/None}。
+    """
     info = {"ip": "", "gw": "", "mask": ""}
+    details = {"info": info, "dns": "", "dhcp": None}
     code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
     if code != 0:
-        return info
+        return details
+    dns = []
+    collecting = False
     for line in out.splitlines():
         s = line.strip()
-        low = s.lower()
-        if not s or "配置" in s and '"' in s:
+        if not s:
             continue
-        # IP 地址 / IPv4 Address(用 low 小写匹配,避免 "IP" 大小写不匹配)
+        low = s.lower()
+        if details["dhcp"] is None and "dhcp" in low and ("启用" in s or "enabled" in low):
+            if ":" in s:
+                val = s.split(":", 1)[1].strip()
+            else:
+                parts = s.split()
+                val = parts[-1] if parts else ""
+            details["dhcp"] = val.lower() in ("是", "yes", "true", "1", "enabled")
+        if "dns" in low and ("server" in low or "服务器" in s):
+            collecting = True
+            if ":" in s:
+                for ip in s.split(":", 1)[1].strip().split():
+                    if _looks_like_ip(ip):
+                        dns.append(ip)
+            continue
+        if collecting:
+            if _looks_like_ip(s):
+                dns.append(s)
+                continue
+            collecting = False
+        if not s or ("配置" in s and '"' in s):
+            continue
         if ("ip 地址" in low or "ip address" in low or "ipv4 address" in low) and ":" in s:
             val = s.split(":", 1)[1].split("(")[0].strip()
             if _looks_like_ip(val):
                 info["ip"] = val
-        # 默认网关 / Default Gateway
         elif ("默认网关" in s or "default gateway" in low) and ":" in s:
             val = s.split(":", 1)[1].strip()
             if _looks_like_ip(val):
                 info["gw"] = val
-        # 子网前缀 / 子网掩码
         elif "子网前缀" in s or "subnet prefix" in low:
-            # 形如 10.55.222.0/24 (掩码 255.255.255.0)
             if "/" in s:
-                seg = s[s.index("/"):]
-                seg = seg.split()[0]
+                seg = s[s.index("/"):].split()[0]
                 try:
                     info["mask"] = str(ipaddress.ip_network("0.0.0.0" + seg, strict=False).netmask)
                 except Exception:
@@ -382,7 +438,13 @@ def get_if_info(name):
                 val = s.split(":", 1)[1].split("(")[0].strip()
                 if _looks_like_ip(val):
                     info["mask"] = val
-    return info
+    details["dns"] = ", ".join(dict.fromkeys(dns))
+    return details
+
+
+def get_if_info(name):
+    """获取网卡的 IP / 网关 / 掩码,返回 dict。"""
+    return get_if_details(name)["info"]
 
 
 def _looks_like_ip(s):
@@ -413,50 +475,12 @@ def normalize_mask(value):
 
 def get_dns(name):
     """获取指定网卡的 DNS 服务器。返回字符串(多个用逗号分隔),自动获取时返回空。"""
-    code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
-    if code != 0:
-        return ""
-    dns = []
-    collecting = False
-    for line in out.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        low = s.lower()
-        # DNS 标题行后的缩进行通常是第二、第三个 DNS 地址。
-        if "dns" in low and ("server" in low or "服务器" in s):
-            collecting = True
-            if ":" not in s:
-                continue
-            val = s.split(":", 1)[1].strip()
-            for ip in val.split():
-                ip = ip.strip()
-                if ip and _looks_like_ip(ip):
-                    dns.append(ip)
-            continue
-        if collecting and _looks_like_ip(s):
-            dns.append(s)
-            continue
-        collecting = False
-    return ", ".join(dict.fromkeys(dns))
+    return get_if_details(name)["dns"]
 
 
 def get_dhcp_enabled(name):
     """判断指定网卡的 IP 是否由 DHCP 自动获取。返回 True/False/None(未知)。"""
-    code, out, _ = run(["netsh", "interface", "ip", "show", "config", "name=" + name])
-    if code != 0:
-        return None
-    for line in out.splitlines():
-        s = line.strip()
-        low = s.lower()
-        if "dhcp" in low and ("启用" in s or "enabled" in low):
-            if ":" in s:
-                val = s.split(":", 1)[1].strip()
-            else:
-                parts = s.split()
-                val = parts[-1] if parts else ""
-            return val.lower() in ("是", "yes", "true", "1", "enabled")
-    return None
+    return get_if_details(name)["dhcp"]
 
 
 # ---------------------------------------------------------------- CIDR 处理
@@ -651,11 +675,19 @@ class App:
         self._apipa_warned = set()
         # 点「手动」后的待填写状态：None=跟随系统，manual=手动可编辑、等待点「应用」
         self.ip_modes = {"wifi": None, "intra": None}
+        # 后台任务：界面线程只做 UI，耗时的命令放到线程里，结果经队列回到界面线程
+        self._ui_queue = queue.Queue()
+        self._task_running = False
+        self._closing = False
+        self._refresh_pending = False
+        self._refresh_pending_repair = False
+        self.busy_var = tk.StringVar(value="")
 
         self.build_ui()
-        self.load_adapters()
-        self.restore_cfg()
-        self.refresh_interfaces()
+        self._busy_widgets = self._collect_busy_widgets(self.root)
+        first_run = self.restore_cfg()
+        if not first_run:
+            self.refresh_interfaces()
         self._bind_auto_save()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -685,6 +717,11 @@ class App:
 
     def _on_close(self):
         """关窗前把还没落盘的输入立即写入配置。"""
+        if self._task_running:
+            if not messagebox.askyesno(
+                    "提示", "有操作正在后台处理，现在退出可能导致配置未保存。确定退出吗？"):
+                return
+        self._closing = True
         if self._save_job is not None:
             try:
                 self.root.after_cancel(self._save_job)
@@ -692,6 +729,77 @@ class App:
                 pass
             self._flush_save()
         self.root.destroy()
+
+    # ---------- 后台任务 ----------
+    def _collect_busy_widgets(self, widget):
+        """收集需要随任务禁用/恢复的交互控件。"""
+        found = []
+        for child in widget.winfo_children():
+            if isinstance(child, (ttk.Button, ttk.Combobox, ttk.Checkbutton)):
+                found.append(child)
+            found.extend(self._collect_busy_widgets(child))
+        return found
+
+    def _set_busy(self, busy, text="处理中…"):
+        """切换忙碌状态：禁用按钮/下拉框，避免并发操作与误导。"""
+        try:
+            self.root.configure(cursor="watch" if busy else "")
+        except tk.TclError:
+            pass
+        self.busy_var.set(text if busy else "")
+        for w in getattr(self, "_busy_widgets", []):
+            try:
+                if busy:
+                    w.state(["disabled"])
+                else:
+                    w.state(["!disabled"])
+            except tk.TclError:
+                pass
+
+    def _start_task(self, work, done, busy_text="处理中…"):
+        """在后台线程执行 work()，完成后在界面线程调用 done(结果)。"""
+        if self._closing:
+            return False
+        if self._task_running:
+            self.log_msg("上一个操作还在处理中，请稍候…")
+            return False
+        self._task_running = True
+        self._set_busy(True, busy_text)
+
+        def runner():
+            try:
+                payload = work()
+                self._ui_queue.put((True, payload, done))
+            except Exception as exc:  # 后台异常不能让线程静默消失
+                self._ui_queue.put((False, exc, done))
+
+        threading.Thread(target=runner, daemon=True).start()
+        self.root.after(40, self._poll_task)
+        return True
+
+    def _poll_task(self):
+        """界面线程轮询后台结果（Tk 控件只能由主线程操作）。"""
+        if self._closing:
+            return
+        try:
+            ok, payload, done = self._ui_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(40, self._poll_task)
+            return
+        self._task_running = False
+        self._set_busy(False)
+        if ok:
+            try:
+                done(payload)
+            except Exception as exc:
+                self.log_msg(f"界面更新失败：{exc}")
+        else:
+            self.log_msg(f"操作失败：{payload}")
+        if self._refresh_pending and not self._task_running and not self._closing:
+            self._refresh_pending = False
+            repair = self._refresh_pending_repair
+            self._refresh_pending_repair = False
+            self.refresh_interfaces(auto_repair=repair)
 
     def _apply_single_mode(self):
         """切换「单网卡模式」：只显示并应用内网那列的网卡，隐藏分流/测试按钮。"""
@@ -763,6 +871,8 @@ class App:
             top_bar, text="单网卡模式", variable=self.single_mode,
             command=self._apply_single_mode)
         self.chk_single.pack(side="right")
+        self.busy_label = ttk.Label(top_bar, textvariable=self.busy_var, foreground="#0a7a4a")
+        self.busy_label.pack(side="right", padx=(0, 10))
 
         # 网卡 + IP/网关 表格
         frm = ttk.LabelFrame(left, text="网卡与地址配置")
@@ -1022,9 +1132,8 @@ class App:
         """先空一行，再用横线加标题切分本次操作。"""
         self._log_append("\n" + "─" * self._log_width_chars() + "\n" + title + "\n")
 
-    def load_adapters(self):
-        """枚举网卡（含已禁用/设备异常），并记录「显示名 → 真实网卡名」映射。"""
-        adapters = get_adapters()
+    def _apply_adapters(self, adapters):
+        """把枚举结果写入下拉框与「显示名 → 真实网卡名」映射。"""
         self.adapter_info = {a["name"]: a for a in adapters}
         self.adapter_map = {self._display_name(a): a["name"] for a in adapters}
         values = [self._display_name(a) for a in adapters]
@@ -1059,7 +1168,40 @@ class App:
         return real_name
 
     def refresh_interfaces(self, auto_repair=False):
-        self.load_adapters()
+        """后台读取网卡信息并刷新界面，不阻塞窗口。"""
+        if self._closing:
+            return
+        if self._task_running:
+            self._refresh_pending = True
+            self._refresh_pending_repair = auto_repair or self._refresh_pending_repair
+            return
+        targets = (
+            self._adapter_name(self.wifi_name),
+            self._adapter_name(self.intra_name),
+        )
+
+        def work():
+            adapters = get_adapters()
+            names = {a["name"] for a in adapters}
+            details = {}
+            for name in targets:
+                if not name or name in details:
+                    continue
+                if name in names:
+                    details[name] = get_if_details(name)
+                else:
+                    details[name] = {
+                        "info": {"ip": "", "gw": "", "mask": ""},
+                        "dns": "", "dhcp": None, "status": get_adapter_state(name),
+                    }
+            return adapters, details
+
+        self._start_task(work, lambda res: self._apply_refresh(res, auto_repair),
+                         "正在读取网卡信息…")
+
+    def _apply_refresh(self, result, auto_repair=False):
+        adapters, details = result
+        self._apply_adapters(adapters)
         # 状态变化后把下拉文字同步成最新显示名（可能带后缀，也可能去掉后缀）
         for var in (self.wifi_name, self.intra_name):
             text = var.get().strip()
@@ -1072,7 +1214,10 @@ class App:
                 continue
             name = self._adapter_name(var)
             adapter = self.adapter_info.get(name)
-            status = adapter["status"] if adapter else get_adapter_state(name)
+            if adapter:
+                status = adapter["status"]
+            else:
+                status = (details.get(name) or {}).get("status", "未知")
             state_var.set(status)
             # 网卡恢复正常后允许下次再自动修复
             if status != "已禁用" and not status.startswith("设备异常"):
@@ -1083,12 +1228,17 @@ class App:
             ("intra", self._adapter_name(self.intra_name), self.intra_ip, self.intra_mask,
              self.intra_gw, self.intra_dns),
         )
+        dhcp_override = {}
         for which, name, ip_var, mask_var, gw_var, dns_var in groups:
             if not name:
                 continue
-            info = get_if_info(name)
-            current_dns = get_dns(name)
-            dhcp = get_dhcp_enabled(name)
+            detail = details.get(name)
+            if not detail:
+                continue
+            info = detail["info"]
+            current_dns = detail["dns"]
+            dhcp = detail["dhcp"]
+            dhcp_override[name] = dhcp
             # DHCP 字段只读，应始终显示系统当前值；手动字段仅在为空时自动填充。
             values = (
                 (ip_var, info.get("ip", "")),
@@ -1113,17 +1263,18 @@ class App:
                     self.log_msg("    未拿到 DHCP，检查网线或改手动")
             else:
                 self._apipa_warned.discard(name)
-        self._update_ip_source()
+        self._update_ip_source(dhcp_override)
         self._render_adapter_details()
         self.log_msg("网卡信息已刷新。")
         if auto_repair:
             self._auto_repair_adapters()
 
     def _auto_repair_adapters(self):
-        """所选网卡被禁用或设备报错时，自动尝试启用/重启一次，不用反复点按钮。
+        """所选网卡被禁用或设备报错时，在后台自动尝试启用/重启一次，不阻塞界面。
 
         每块网卡在一次运行中只自动尝试一次，避免失败后反复重启形成循环。
         """
+        targets = []
         for var, label in ((self.wifi_name, "外网"), (self.intra_name, "内网")):
             name = self._adapter_name(var)
             if not name:
@@ -1143,16 +1294,33 @@ class App:
                 continue
             self._auto_repaired.add(name)
             self.log_msg(f"  {label}网卡 {name} 当前为「{status}」，自动尝试修复...")
-            if is_error:
-                code, out, err = restart_adapter(name, adapter.get("instance_id", ""))
-            else:
-                code, out, err = enable_adapter(name)
-            if code == 0:
-                self.log_msg("    ✓ 已自动下发命令，2 秒后刷新网卡列表")
+            targets.append((name, is_error, adapter.get("instance_id", "")))
+        if not targets:
+            return
+
+        def work():
+            results = []
+            for name, is_error, iid in targets:
+                if is_error:
+                    code, out, err = restart_adapter(name, iid)
+                else:
+                    code, out, err = enable_adapter(name)
+                results.append((code, out, err))
+            return results
+
+        def done(results):
+            any_ok = False
+            for code, out, err in results:
+                if code == 0:
+                    any_ok = True
+                    self.log_msg("    ✓ 已自动下发命令，2 秒后刷新网卡列表")
+                else:
+                    self.log_msg(f"    ✗ 自动修复失败：{err or out}")
+                    self.log_msg("      请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
+            if any_ok:
                 self.root.after(2000, self.refresh_interfaces)
-            else:
-                self.log_msg(f"    ✗ 自动修复失败：{err or out}")
-                self.log_msg("      请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
+
+        self._start_task(work, done, "正在修复网卡…")
 
     def _render_adapter_details(self):
         """把两块已选网卡的信息填进详情网格（左右两栏，标签与值各自对齐）。"""
@@ -1200,7 +1368,7 @@ class App:
             readonlybackground="#ededed", insertbackground="#1c1c1c",
             font=("Consolas", 10))
 
-    def _update_ip_source(self):
+    def _update_ip_source(self, dhcp_override=None):
         """检测每块网卡的 IP 来源,高亮对应按钮并锁定/解锁 IP/网关/DNS 框。"""
         groups = (
             ("wifi", self.wifi_name, self.btn_wifi_dhcp, self.btn_wifi_manual,
@@ -1217,6 +1385,8 @@ class App:
                 dhcp = False
             elif mode == "dhcp":
                 dhcp = True
+            elif dhcp_override and name in dhcp_override:
+                dhcp = dhcp_override[name]
             else:
                 dhcp = get_dhcp_enabled(name)
             entries = (ip_entry, mask_entry, gw_entry, dns_entry)
@@ -1260,19 +1430,31 @@ class App:
             return
 
         if use_dhcp:
-            # 切到 DHCP:IP/网关/DNS 全部自动获取
-            code, out, err = run(["netsh", "interface", "ip", "set", "address",
-                                  "name=" + name, "dhcp"])
-            if code != 0 and not self._is_already_dhcp(out, err):
-                self.log_msg(f"✗ {name} 切换到 DHCP 失败: {err or out}")
-                return
-            # DNS 也切 DHCP
-            run(["netsh", "interface", "ipv4", "set", "dnsservers",
-                 "name=" + name, "source=dhcp"])
-            if code == 0:
-                self.log_msg(f"✓ {name} 已切换到 DHCP 自动获取(IP/网关/DNS 全自动)")
-            else:
-                self.log_msg(f"  {name} 原本就是 DHCP 自动获取，无需切换")
+            # 切到 DHCP:IP/网关/DNS 全部自动获取（放后台，避免界面卡住）
+            def work():
+                code, out, err = run(["netsh", "interface", "ip", "set", "address",
+                                      "name=" + name, "dhcp"])
+                dns_result = None
+                if code == 0 or self._is_already_dhcp(out, err):
+                    dns_result = run(["netsh", "interface", "ipv4", "set", "dnsservers",
+                                      "name=" + name, "source=dhcp"])
+                return code, out, err, dns_result
+
+            def done(result):
+                code, out, err, _dns_result = result
+                if code != 0 and not self._is_already_dhcp(out, err):
+                    self.log_msg(f"✗ {name} 切换到 DHCP 失败: {err or out}")
+                    return
+                if code == 0:
+                    self.log_msg(f"✓ {name} 已切换到 DHCP 自动获取(IP/网关/DNS 全自动)")
+                else:
+                    self.log_msg(f"  {name} 原本就是 DHCP 自动获取，无需切换")
+                # 切到 DHCP 成功后，模式跟随系统
+                self.ip_modes[which] = None
+                self.refresh_interfaces()
+
+            self._start_task(work, done, f"正在把 {name} 切换到 DHCP…")
+            return
         else:
             # 切到手动：只解锁输入框让用户填写，点「应用 IP/网关/DNS」时再写入系统
             self.ip_modes[which] = "manual"
@@ -1282,14 +1464,14 @@ class App:
                          "再点『应用 IP/网关/DNS』。")
             return
 
-        # 切到 DHCP 成功后，模式跟随系统
-        self.ip_modes[which] = None
-        # 刷新界面状态
-        self.refresh_interfaces()
-
     def auto_detect_adapters(self, first_run=False):
         """自动挑选外网/内网网卡与内网网关；网段为空时补默认私网段。"""
-        wifi, intra, intra_gw = detect_adapters()
+        self._start_task(detect_adapters,
+                         lambda res: self._apply_auto_detect(res, first_run),
+                         "正在自动检测网卡…")
+
+    def _apply_auto_detect(self, result, first_run=False):
+        wifi, intra, intra_gw = result
         notes = []
         if wifi and self._adapter_name(self.wifi_name) != wifi:
             self.wifi_name.set(self._display_for(wifi))
@@ -1342,89 +1524,105 @@ class App:
         if single:
             configs = [
                 ("intra", "网卡", intra_name, self.intra_ip.get(),
-                 self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
+                 self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get()),
             ]
         else:
             configs = [
                 ("wifi", "WiFi", wifi_name, self.wifi_ip.get(),
-                 self.wifi_mask.get(), self.wifi_gw.get(), self.wifi_dns.get(), self.wifi_mask),
+                 self.wifi_mask.get(), self.wifi_gw.get(), self.wifi_dns.get()),
                 ("intra", "内网", intra_name, self.intra_ip.get(),
-                 self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get(), self.intra_mask),
+                 self.intra_mask.get(), self.intra_gw.get(), self.intra_dns.get()),
             ]
-        skipped = []
-        for which, label, name, ip_val, mask_raw, gw_val, dns_val, mask_var in configs:
-            if not name:
-                continue
-            # DHCP 网卡:IP/网关/DNS 全自动,跳过手动设置（最后合并成一行提示）
-            # 用户点过「手动」的网卡即使系统当前仍是 DHCP，也按手动值写入
-            if self.ip_modes.get(which) != "manual" and get_dhcp_enabled(name) is True:
-                skipped.append(f"{label}[{name}]")
-                continue
+        modes = {which: self.ip_modes.get(which) for which, *_ in configs}
 
-            ip_val = ip_val.strip()
-            mask_val = normalize_mask(mask_raw)
-            gw_val = gw_val.strip()
-
-            if not _looks_like_ip(ip_val):
-                self.log_msg(f"  ✗ {label}[{name}]: 本机 IP 必须填写(手动网卡)")
-                continue
-            if not mask_val:
-                self.log_msg(f"  ✗ {label}[{name}]: 子网掩码无效，可填写 /24、24 或 255.255.255.0")
-                continue
-            if not _looks_like_ip(gw_val):
-                self.log_msg(f"  ✗ {label}[{name}]: 网关必须填写(手动网卡)")
-                continue
-
-            # 设置静态 IP + 掩码 + 网关
-            code, out, err = run(["netsh", "interface", "ip", "set", "address",
-                                  "name=" + name, "static", ip_val,
-                                  mask_val, gw_val])
-            if code == 0:
-                mask_var.set(mask_val)
-                self.log_msg(f"  ✓ {label}[{name}]: IP={ip_val} 掩码={mask_val} 网关={gw_val}")
-            else:
-                self.log_msg(f"  ✗ {name} 设置 IP/网关失败: {err or out}")
-                continue
-
-            # 设置 DNS:留空时自动获取；非空但含非法地址时不修改现有 DNS。
-            dns_clean = dns_val.strip()
-            dns_list = [d.strip() for d in dns_clean.replace(",", " ").split() if d.strip()]
-            invalid_dns = [d for d in dns_list if not _looks_like_ip(d)]
-            valid_dns = list(dict.fromkeys(d for d in dns_list if _looks_like_ip(d)))
-
-            if invalid_dns:
-                self.log_msg(f"  ✗ {label}[{name}]: DNS 地址无效，未修改: {', '.join(invalid_dns)}")
-            elif not valid_dns:
-                code, out, err = run(["netsh", "interface", "ipv4", "set", "dnsservers",
-                                      "name=" + name, "source=dhcp"])
-                if code == 0:
-                    self.log_msg(f"  {label}[{name}]: DNS 留空 → 已设为自动分配")
-                else:
-                    self.log_msg(f"  ✗ {name} 设 DNS 自动失败: {err or out}")
-            else:
-                first = valid_dns[0]
-                code, out, err = run(["netsh", "interface", "ipv4", "set", "dnsservers",
-                                      "name=" + name, "source=static", "address=" + first,
-                                      "validate=no"])
-                if code != 0:
-                    self.log_msg(f"  ✗ {name} 设置首选 DNS {first} 失败: {err or out}")
+        def work():
+            logs = []
+            masks = {}
+            resets = []
+            skipped = []
+            for which, label, name, ip_raw, mask_raw, gw_raw, dns_raw in configs:
+                if not name:
                     continue
-                self.log_msg(f"  ✓ {label}[{name}]: 首选 DNS={first}")
-                for i, ip in enumerate(valid_dns[1:], start=2):
-                    cmd = ["netsh", "interface", "ipv4", "add", "dnsservers",
-                           "name=" + name, "address=" + ip, "index=" + str(i), "validate=no"]
-                    code, out, err = run(cmd)
+                # DHCP 网卡:IP/网关/DNS 全自动,跳过手动设置（最后合并成一行提示）
+                # 用户点过「手动」的网卡即使系统当前仍是 DHCP，也按手动值写入
+                if modes.get(which) != "manual" and get_dhcp_enabled(name) is True:
+                    skipped.append(f"{label}[{name}]")
+                    continue
+                ip_val = ip_raw.strip()
+                mask_val = normalize_mask(mask_raw)
+                gw_val = gw_raw.strip()
+                if not _looks_like_ip(ip_val):
+                    logs.append(f"  ✗ {label}[{name}]: 本机 IP 必须填写(手动网卡)")
+                    continue
+                if not mask_val:
+                    logs.append(f"  ✗ {label}[{name}]: 子网掩码无效，可填写 /24、24 或 255.255.255.0")
+                    continue
+                if not _looks_like_ip(gw_val):
+                    logs.append(f"  ✗ {label}[{name}]: 网关必须填写(手动网卡)")
+                    continue
+
+                # 设置静态 IP + 掩码 + 网关
+                code, out, err = run(["netsh", "interface", "ip", "set", "address",
+                                      "name=" + name, "static", ip_val,
+                                      mask_val, gw_val])
+                if code == 0:
+                    masks[which] = mask_val
+                    logs.append(f"  ✓ {label}[{name}]: IP={ip_val} 掩码={mask_val} 网关={gw_val}")
+                else:
+                    logs.append(f"  ✗ {name} 设置 IP/网关失败: {err or out}")
+                    continue
+
+                # 设置 DNS:留空时自动获取；非空但含非法地址时不修改现有 DNS。
+                dns_clean = dns_raw.strip()
+                dns_list = [d.strip() for d in dns_clean.replace(",", " ").split() if d.strip()]
+                invalid_dns = [d for d in dns_list if not _looks_like_ip(d)]
+                valid_dns = list(dict.fromkeys(d for d in dns_list if _looks_like_ip(d)))
+
+                if invalid_dns:
+                    logs.append(f"  ✗ {label}[{name}]: DNS 地址无效，未修改: {', '.join(invalid_dns)}")
+                elif not valid_dns:
+                    code, out, err = run(["netsh", "interface", "ipv4", "set", "dnsservers",
+                                          "name=" + name, "source=dhcp"])
                     if code == 0:
-                        self.log_msg(f"  ✓ {label}[{name}]: 备用 DNS {i - 1}={ip}")
+                        logs.append(f"  {label}[{name}]: DNS 留空 → 已设为自动分配")
                     else:
-                        self.log_msg(f"  ✗ {name} 设 DNS {ip} 失败: {err or out}")
+                        logs.append(f"  ✗ {name} 设 DNS 自动失败: {err or out}")
+                else:
+                    first = valid_dns[0]
+                    code, out, err = run(["netsh", "interface", "ipv4", "set", "dnsservers",
+                                          "name=" + name, "source=static", "address=" + first,
+                                          "validate=no"])
+                    if code != 0:
+                        logs.append(f"  ✗ {name} 设置首选 DNS {first} 失败: {err or out}")
+                        continue
+                    logs.append(f"  ✓ {label}[{name}]: 首选 DNS={first}")
+                    for i, ip in enumerate(valid_dns[1:], start=2):
+                        cmd = ["netsh", "interface", "ipv4", "add", "dnsservers",
+                               "name=" + name, "address=" + ip, "index=" + str(i), "validate=no"]
+                        code, out, err = run(cmd)
+                        if code == 0:
+                            logs.append(f"  ✓ {label}[{name}]: 备用 DNS {i - 1}={ip}")
+                        else:
+                            logs.append(f"  ✗ {name} 设 DNS {ip} 失败: {err or out}")
 
-            # 写入手动值成功后，模式回到跟随系统
-            self.ip_modes[which] = None
+                # 写入手动值成功后，模式回到跟随系统
+                resets.append(which)
 
-        if skipped:
-            self.log_msg("  " + "、".join(skipped) + " 都是 DHCP 自动获取，跳过手动设置")
-        self.save()
+            if skipped:
+                logs.append("  " + "、".join(skipped) + " 都是 DHCP 自动获取，跳过手动设置")
+            return logs, masks, resets
+
+        def done(result):
+            logs, masks, resets = result
+            for line in logs:
+                self.log_msg(line)
+            for which, mask_val in masks.items():
+                (self.wifi_mask if which == "wifi" else self.intra_mask).set(mask_val)
+            for which in resets:
+                self.ip_modes[which] = None
+            self.save()
+
+        self._start_task(work, done, "正在应用 IP / 网关 / DNS…")
 
     def auto_detect_networks(self):
         """从系统路由表识别「走内网网关」的网段,合并到文本框(只去重,保留子集)。"""
@@ -1432,33 +1630,32 @@ class App:
         if not intra_gw:
             messagebox.showwarning("提示", "请先填内网网关(或点刷新自动填充)。")
             return
-        routes = get_intra_routes(intra_gw)
-        if not routes:
-            self.log_msg("未在路由表里找到匹配内网网关的路由。")
-            return
-        # 收集路由表里的 CIDR,排除默认路由
-        scanned = []
-        for r in routes:
-            if r["dest"] == "0.0.0.0":
-                continue
-            scanned.append(r["cidr"])
-
-        # 合并:路由表扫描结果 + 文本框已有内容,只去重(保留子集),再统一排序
         existing = self.get_networks()
-        merged = []
-        seen = set()
-        for n in scanned + existing:
-            if n not in seen:
-                seen.add(n)
-                merged.append(n)
-        merged = self._sort_networks(merged)
 
-        # 写回文本框
-        self.net_txt.delete("1.0", "end")
-        self.net_txt.insert("1.0", "\n".join(merged))
-        self.update_net_info()
-        self.log_msg("已合并内网网段(仅去重+排序):\n  " + "\n  ".join(merged))
-        self.save()
+        def work():
+            routes = get_intra_routes(intra_gw)
+            if not routes:
+                return None
+            scanned = [r["cidr"] for r in routes if r["dest"] != "0.0.0.0"]
+            merged = []
+            seen = set()
+            for n in scanned + existing:
+                if n not in seen:
+                    seen.add(n)
+                    merged.append(n)
+            return self._sort_networks(merged)
+
+        def done(merged):
+            if merged is None:
+                self.log_msg("未在路由表里找到匹配内网网关的路由。")
+                return
+            self.net_txt.delete("1.0", "end")
+            self.net_txt.insert("1.0", "\n".join(merged))
+            self.update_net_info()
+            self.log_msg("已合并内网网段(仅去重+排序):\n  " + "\n  ".join(merged))
+            self.save()
+
+        self._start_task(work, done, "正在识别内网网段…")
 
     def fill_three_big_networks(self):
         """快速追加 RFC 1918 三个私网大段(与已有内容合并,只去重,统一排序)。"""
@@ -1541,16 +1738,23 @@ class App:
             return
         if status.startswith("设备异常"):
             self.log_msg(f"重启网卡 {name}（当前：{status}）...")
-            code, out, err = restart_adapter(name, adapter.get("instance_id", ""))
+            def work():
+                return restart_adapter(name, adapter.get("instance_id", ""))
         else:
             self.log_msg(f"启用网卡 {name}（当前：{status}）...")
-            code, out, err = enable_adapter(name)
-        if code == 0:
-            self.log_msg("  ✓ 已下发命令，2 秒后自动刷新网卡列表")
-            self.root.after(2000, self.refresh_interfaces)
-        else:
-            self.log_msg(f"  ✗ 操作失败：{err or out}")
-            self.log_msg("    反复失败时，请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
+            def work():
+                return enable_adapter(name)
+
+        def done(result):
+            code, out, err = result
+            if code == 0:
+                self.log_msg("  ✓ 已下发命令，2 秒后自动刷新网卡列表")
+                self.root.after(2000, self.refresh_interfaces)
+            else:
+                self.log_msg(f"  ✗ 操作失败：{err or out}")
+                self.log_msg("    反复失败时，请到设备管理器对该网卡禁用再启用，或关机断电后重启。")
+
+        self._start_task(work, done, "正在操作网卡…")
 
     def enable(self):
         """开启分流。"""
@@ -1582,66 +1786,83 @@ class App:
             messagebox.showerror("网段格式错误", "请修正以下网段:\n" + "\n".join(invalid_nets))
             return
 
-        wifi_idx = get_if_index(wifi)
-        intra_idx = get_if_index(intra)
-        if wifi_idx is None or intra_idx is None:
-            messagebox.showerror("接口错误", "无法取得所选网卡的接口索引，请刷新网卡后重试。")
-            return
-
-        self.log_rule(f"开启分流 —— WiFi[{wifi}] idx={wifi_idx}  内网[{intra}] idx={intra_idx}")
-
-        # 1) 保存原始跃点设置，再让 WiFi 默认路由优先。
-        self.wifi_metric_state = get_interface_metric_state(wifi_idx)
-        code, out, err = set_interface_metric(wifi_idx, 10)
-        if code == 0:
-            self.log_msg("已设置 WiFi 默认路由优先(跃点 10)")
-        else:
-            self.log_msg(f"✗ 设置 WiFi 跃点失败: {err or out}")
-        self.save()
-
-        # 2) 只记录本工具实际新建的路由；已存在路由绝不纳入删除清单。
-        effective = 0
-        added = 0
-        for net in nets:
-            if route_exists(net, intra_gw):
-                self.log_msg(f"  - 路由 {net} -> {intra_gw} 已存在，保留但不接管")
-                effective += 1
-                continue
-            code, out, err = add_route(net, intra_gw, intra_idx)
+        def work():
+            wifi_idx = get_if_index(wifi)
+            intra_idx = get_if_index(intra)
+            if wifi_idx is None or intra_idx is None:
+                return {"error": "无法取得所选网卡的接口索引，请刷新网卡后重试。"}
+            logs = []
+            # 1) 保存原始跃点设置，再让 WiFi 默认路由优先。
+            metric_state = get_interface_metric_state(wifi_idx)
+            code, out, err = set_interface_metric(wifi_idx, 10)
             if code == 0:
-                self.log_msg(f"  ✓ 添加内网路由 {net} -> {intra_gw}")
-                self.managed_routes.append({
-                    "cidr": net,
-                    "gateway": intra_gw,
-                    "if_index": intra_idx,
-                })
-                effective += 1
-                added += 1
-                self.save()
+                logs.append("已设置 WiFi 默认路由优先(跃点 10)")
             else:
-                low = (out + err).lower()
-                if "already exists" in low or "已存在" in low or "对象已存在" in low:
-                    self.log_msg(f"  - 路由 {net} 已存在，但不是本工具新建，不接管")
-                    effective += 1
-                else:
-                    self.log_msg(f"  ✗ 添加 {net} 失败: {err or out}")
+                logs.append(f"✗ 设置 WiFi 跃点失败: {err or out}")
 
-        if effective == len(nets):
-            self.status_var.set("已开启")
-        elif effective:
-            self.status_var.set("部分生效")
-        else:
-            self.status_var.set("开启失败")
-            if self.wifi_metric_state:
-                code, out, err = restore_interface_metric(
-                    self.wifi_metric_state.get("if_index"), self.wifi_metric_state)
+            # 2) 只记录本工具实际新建的路由；已存在路由绝不纳入删除清单。
+            effective = 0
+            added = 0
+            new_routes = []
+            for net in nets:
+                if route_exists(net, intra_gw):
+                    logs.append(f"  - 路由 {net} -> {intra_gw} 已存在，保留但不接管")
+                    effective += 1
+                    continue
+                code, out, err = add_route(net, intra_gw, intra_idx)
                 if code == 0:
-                    self.log_msg("未添加任何路由，已自动恢复 WiFi 原始跃点")
-                    self.wifi_metric_state = None
+                    logs.append(f"  ✓ 添加内网路由 {net} -> {intra_gw}")
+                    new_routes.append({
+                        "cidr": net,
+                        "gateway": intra_gw,
+                        "if_index": intra_idx,
+                    })
+                    effective += 1
+                    added += 1
                 else:
-                    self.log_msg(f"✗ 自动恢复 WiFi 跃点失败: {err or out}")
-        self.log_msg(f"完成：{effective}/{len(nets)} 条路由生效，其中本工具新建 {added} 条。")
-        self.save()
+                    low = (out + err).lower()
+                    if "already exists" in low or "已存在" in low or "对象已存在" in low:
+                        logs.append(f"  - 路由 {net} 已存在，但不是本工具新建，不接管")
+                        effective += 1
+                    else:
+                        logs.append(f"  ✗ 添加 {net} 失败: {err or out}")
+
+            if effective == len(nets):
+                status = "已开启"
+            elif effective:
+                status = "部分生效"
+            else:
+                status = "开启失败"
+                if metric_state:
+                    code, out, err = restore_interface_metric(
+                        metric_state.get("if_index"), metric_state)
+                    if code == 0:
+                        logs.append("未添加任何路由，已自动恢复 WiFi 原始跃点")
+                        metric_state = None
+                    else:
+                        logs.append(f"✗ 自动恢复 WiFi 跃点失败: {err or out}")
+            logs.append(f"完成：{effective}/{len(nets)} 条路由生效，其中本工具新建 {added} 条。")
+            return {
+                "title": f"开启分流 —— WiFi[{wifi}] idx={wifi_idx}  内网[{intra}] idx={intra_idx}",
+                "logs": logs,
+                "status": status,
+                "new_routes": new_routes,
+                "metric_state": metric_state,
+            }
+
+        def done(result):
+            if result.get("error"):
+                messagebox.showerror("接口错误", result["error"])
+                return
+            self.log_rule(result["title"])
+            for line in result["logs"]:
+                self.log_msg(line)
+            self.managed_routes.extend(result["new_routes"])
+            self.wifi_metric_state = result["metric_state"]
+            self.status_var.set(result["status"])
+            self.save()
+
+        self._start_task(work, done, "正在开启分流…")
 
     def disable(self):
         if not is_admin():
@@ -1649,43 +1870,56 @@ class App:
             return
         self.log_rule("关闭分流 —— 删除本次开启时添加的内网路由")
 
-        deleted = 0
-        failed = []
-        if not self.managed_routes:
-            self.log_msg("没有本工具新建的路由记录，不删除系统或其他软件的路由。")
-        for item in self.managed_routes:
-            if not isinstance(item, dict):
-                self.log_msg("  - 忽略旧版本的不安全路由记录")
-                continue
-            net = item.get("cidr", "")
-            gateway = item.get("gateway")
-            if_index = item.get("if_index")
-            code, out, err = del_route(net, gateway, if_index)
-            if code == 0:
-                self.log_msg(f"  ✓ 精确删除路由 {net} -> {gateway} if={if_index}")
-                deleted += 1
-            else:
-                low = (out + err).lower()
-                if "找不到" in low or "not found" in low or "cannot find" in low:
-                    self.log_msg(f"  - 路由 {net} 已不存在,跳过")
+        items = list(self.managed_routes)
+        metric_state = self.wifi_metric_state
+
+        def work():
+            logs = []
+            deleted = 0
+            failed = []
+            if not items:
+                logs.append("没有本工具新建的路由记录，不删除系统或其他软件的路由。")
+            for item in items:
+                if not isinstance(item, dict):
+                    logs.append("  - 忽略旧版本的不安全路由记录")
+                    continue
+                net = item.get("cidr", "")
+                gateway = item.get("gateway")
+                if_index = item.get("if_index")
+                code, out, err = del_route(net, gateway, if_index)
+                if code == 0:
+                    logs.append(f"  ✓ 精确删除路由 {net} -> {gateway} if={if_index}")
+                    deleted += 1
                 else:
-                    self.log_msg(f"  ✗ 删除 {net} 失败: {err or out}")
-                    failed.append(item)
+                    low = (out + err).lower()
+                    if "找不到" in low or "not found" in low or "cannot find" in low:
+                        logs.append(f"  - 路由 {net} 已不存在,跳过")
+                    else:
+                        logs.append(f"  ✗ 删除 {net} 失败: {err or out}")
+                        failed.append(item)
+            metric_cleared = False
+            if metric_state:
+                wifi_idx = metric_state.get("if_index")
+                code, out, err = restore_interface_metric(wifi_idx, metric_state)
+                if code == 0:
+                    logs.append("✓ 已恢复 WiFi 原始跃点设置")
+                    metric_cleared = True
+                else:
+                    logs.append(f"✗ 恢复 WiFi 跃点失败: {err or out}")
+            logs.append(f"完成:共删除 {deleted} 条本工具创建的内网路由。")
+            return logs, failed, metric_cleared
 
-        self.managed_routes = failed
-
-        if self.wifi_metric_state:
-            wifi_idx = self.wifi_metric_state.get("if_index")
-            code, out, err = restore_interface_metric(wifi_idx, self.wifi_metric_state)
-            if code == 0:
-                self.log_msg("✓ 已恢复 WiFi 原始跃点设置")
+        def done(result):
+            logs, failed, metric_cleared = result
+            for line in logs:
+                self.log_msg(line)
+            self.managed_routes = failed
+            if metric_cleared:
                 self.wifi_metric_state = None
-            else:
-                self.log_msg(f"✗ 恢复 WiFi 跃点失败: {err or out}")
+            self.status_var.set("已关闭" if not failed else "关闭不完整")
+            self.save()
 
-        self.status_var.set("已关闭" if not failed else "关闭不完整")
-        self.log_msg(f"完成:共删除 {deleted} 条本工具创建的内网路由。")
-        self.save()
+        self._start_task(work, done, "正在关闭分流…")
 
     def test_connection(self):
         """显示系统选路，并使用对应源 IP ping 内网网关和外网 DNS。"""
@@ -1696,28 +1930,38 @@ class App:
             ("内网网关", intra_gw, self.intra_ip.get(), self._adapter_name(self.intra_name)),
             ("外网 DNS", "223.5.5.5", self.wifi_ip.get(), self._adapter_name(self.wifi_name)),
         ]
-        for label, target, source_ip, expected_name in tests:
-            if not _looks_like_ip(target):
-                self.log_msg(f"  - {label}: 未填写有效目标，跳过")
-                continue
-            selected = find_best_route(target)
-            if selected:
-                self.log_msg(
-                    f"  {label}选路: {target} -> {selected.get('interface')} "
-                    f"(源IP {selected.get('source')}, 网关 {selected.get('gateway')}, "
-                    f"路由 {selected.get('prefix')})"
-                )
-                if expected_name and str(selected.get("interface", "")).casefold() != expected_name.casefold():
-                    self.log_msg(f"    ! 实际接口与界面选择的 [{expected_name}] 不一致")
-            cmd = ["ping", "-4", "-n", "2", "-w", "2000"]
-            if _looks_like_ip(source_ip):
-                cmd += ["-S", source_ip]
-            else:
-                self.log_msg("    ! 缺少有效源 IP，本次 ping 无法绑定指定网卡")
-            code, out, _ = run(cmd + [target])
-            ok = code == 0 and "ttl=" in out.lower()
-            self.log_msg(f"    {'✓ 可达' if ok else '✗ 不可达'}" +
-                         (f"（绑定源 IP {source_ip}）" if _looks_like_ip(source_ip) else ""))
+
+        def work():
+            logs = []
+            for label, target, source_ip, expected_name in tests:
+                if not _looks_like_ip(target):
+                    logs.append(f"  - {label}: 未填写有效目标，跳过")
+                    continue
+                selected = find_best_route(target)
+                if selected:
+                    logs.append(
+                        f"  {label}选路: {target} -> {selected.get('interface')} "
+                        f"(源IP {selected.get('source')}, 网关 {selected.get('gateway')}, "
+                        f"路由 {selected.get('prefix')})"
+                    )
+                    if expected_name and str(selected.get("interface", "")).casefold() != expected_name.casefold():
+                        logs.append(f"    ! 实际接口与界面选择的 [{expected_name}] 不一致")
+                cmd = ["ping", "-4", "-n", "2", "-w", "2000"]
+                if _looks_like_ip(source_ip):
+                    cmd += ["-S", source_ip]
+                else:
+                    logs.append("    ! 缺少有效源 IP，本次 ping 无法绑定指定网卡")
+                code, out, _ = run(cmd + [target])
+                ok = code == 0 and "ttl=" in out.lower()
+                logs.append(f"    {'✓ 可达' if ok else '✗ 不可达'}" +
+                            (f"（绑定源 IP {source_ip}）" if _looks_like_ip(source_ip) else ""))
+            return logs
+
+        def done(logs):
+            for line in logs:
+                self.log_msg(line)
+
+        self._start_task(work, done, "正在测试连接（约几秒）…")
 
     @staticmethod
     def _disp_width(s):
@@ -1861,7 +2105,7 @@ class App:
             self.net_txt.insert("1.0", "\n".join(DEFAULT_NETWORKS))
             self.update_net_info()
             self.auto_detect_adapters(first_run=True)
-            return
+            return True
         self.wifi_name.set(cfg.get("wifi_name", ""))
         self.intra_name.set(cfg.get("intra_name", ""))
         # 配置里存真实网卡名；若该网卡已禁用/异常，换成带状态后缀的显示名
@@ -1905,6 +2149,7 @@ class App:
             self.log_msg("检测到旧配置把内外网设为同一网卡，已清空内网网卡，请重新选择。")
         if self.managed_routes or self.wifi_metric_state:
             self.status_var.set("检测到上次未关闭")
+        return False
 
 
 def main():
